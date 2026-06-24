@@ -856,7 +856,8 @@ internal data class SlashCommand(
 internal enum class SlashAction {
     ModeChat, ModeAgent, Clear, Help, Health,
     OpenServer, OpenHardware, OpenCron, OpenArchive, OpenVideo, OpenNews, OpenSettings, OpenAbout,
-    PromptSetup, PromptVisual, PromptResearch, PromptWeb, PromptImage, PromptVideo, PromptNews
+    PromptSetup, PromptVisual, PromptResearch, PromptWeb, PromptImage, PromptVideo, PromptNews,
+    InsertText
 }
 
 internal fun slashCommands(): List<SlashCommand> = listOf(
@@ -883,15 +884,52 @@ internal fun slashCommands(): List<SlashCommand> = listOf(
     SlashCommand("/help", "Aiuto", "Mostra comandi", SlashAction.Help)
 )
 
-internal fun filterSlashCommands(query: String): List<SlashCommand> {
+internal fun filterSlashCommands(query: String, remoteSkills: List<SlashCommand> = emptyList()): List<SlashCommand> {
     if (query.isEmpty() || !query.startsWith("/")) return emptyList()
     val q = query.lowercase()
     val needle = q.trimStart('/')
-    return slashCommands().filter { cmd ->
+    val allCommands = slashCommands() + remoteSkills
+    return allCommands.filter { cmd ->
         cmd.display.startsWith(q, ignoreCase = true) ||
             cmd.display.contains(needle, ignoreCase = true) ||
             cmd.title.contains(needle, ignoreCase = true)
     }.take(10)
+}
+
+internal suspend fun fetchRemoteSkills(baseUrl: String, secret: String): List<SlashCommand> {
+    return try {
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val url = "${baseUrl.trimEnd('/')}/skills"
+        val request = okhttp3.Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $secret")
+            .get()
+            .build()
+        val response = client.newCall(request).execute()
+        if (!response.isSuccessful) return emptyList()
+        val body = response.body?.string() ?: return emptyList()
+        val arr = org.json.JSONArray(body)
+        val result = mutableListOf<SlashCommand>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val name = obj.optString("name", "")
+            if (name.isEmpty()) continue
+            val desc = obj.optString("description", "")
+            val cat = obj.optString("category", "")
+            result.add(SlashCommand(
+                display = "/$name",
+                title = cat.replaceFirstChar { it.uppercase() },
+                description = desc,
+                action = SlashAction.InsertText
+            ))
+        }
+        result
+    } catch (_: Exception) {
+        emptyList()
+    }
 }
 
 @Composable

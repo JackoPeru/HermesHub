@@ -752,6 +752,17 @@ private fun ChatApp() {
     var sidebarOpen by rememberSaveable { mutableStateOf(false) }
     var savedDraft by rememberSaveable { mutableStateOf("") }
     val chatState = remember { ChatStateHolder().apply { draft = savedDraft } }
+    LaunchedEffect(settings.gatewayUrl) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val secret = loadGatewaySecret(context) ?: ""
+                val skills = fetchRemoteSkills(settings.gatewayUrl, secret)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    chatState.remoteSkills = skills
+                }
+            } catch (_: Exception) { }
+        }
+    }
     LaunchedEffect(chatState.draft) {
         if (chatState.draft != savedDraft) {
             savedDraft = chatState.draft
@@ -1211,7 +1222,7 @@ private fun ChatScreen(
                 }
             }
         }
-        val slashMatches = remember(state.draft) { filterSlashCommands(state.draft) }
+        val slashMatches = remember(state.draft, state.remoteSkills) { filterSlashCommands(state.draft, state.remoteSkills) }
         if (slashMatches.isNotEmpty() && !state.sending) {
             SlashCommandList(commands = slashMatches) { cmd ->
                 state.draft = ""
@@ -1605,6 +1616,7 @@ private fun executeSlashCommand(
         SlashAction.OpenNews -> onSwitchTab(Tab.News)
         SlashAction.OpenSettings -> onSwitchTab(Tab.Settings)
         SlashAction.OpenAbout -> onSwitchTab(Tab.Profile)
+        SlashAction.InsertText -> setDraft(command.display + " ")
     }
 }
 

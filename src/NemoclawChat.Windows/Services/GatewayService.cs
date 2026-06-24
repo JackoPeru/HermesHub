@@ -146,6 +146,11 @@ public sealed record HardwareSnapshot(
     IReadOnlyList<HardwareGpuRecord> Gpus,
     string Message);
 
+public sealed record RemoteSkill(
+    string Name,
+    string Description,
+    string Category);
+
 public static class GatewayService
 {
     internal const string HermesFallbackApiKey = GatewayCredentialStore.DefaultApiKey;
@@ -836,6 +841,43 @@ public static class GatewayService
 
         return string.Equals(settings.PreferredApi, "openai-responses", StringComparison.OrdinalIgnoreCase) &&
                string.Equals(mode, "Agente", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static async Task<IReadOnlyList<RemoteSkill>> GetSkillsAsync(AppSettings settings)
+    {
+        try
+        {
+            await EnsureReachableGatewayAsync(settings);
+            var response = await SendBufferedAsync(
+                token => BuildRequest(HttpMethod.Get, $"{settings.GatewayUrl.TrimEnd('/')}/skills", token),
+                allowCompatAuth: true);
+            if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(response.Body))
+            {
+                return [];
+            }
+
+            var skills = new List<RemoteSkill>();
+            using var doc = JsonDocument.Parse(response.Body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    var name = el.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    var desc = el.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
+                    var cat = el.TryGetProperty("category", out var c) ? c.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        skills.Add(new RemoteSkill(name, desc, cat));
+                    }
+                }
+            }
+
+            return skills;
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     public static async Task<string> SendHermesRequestAsync(AppSettings settings, HttpMethod method, string path, string? jsonPayload = null)

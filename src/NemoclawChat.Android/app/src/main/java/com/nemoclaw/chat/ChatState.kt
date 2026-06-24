@@ -21,6 +21,7 @@ internal class ChatStateHolder {
     var previousResponseId: String? by mutableStateOf(null)
     var isRecordingVoiceNote: Boolean by mutableStateOf(false)
     var tempVoiceNoteFile: java.io.File? = null
+    var remoteSkills: List<SlashCommand> by mutableStateOf(emptyList())
 
     val activeStreams: androidx.compose.runtime.snapshots.SnapshotStateMap<String, ActiveStreamState> = androidx.compose.runtime.mutableStateMapOf()
 

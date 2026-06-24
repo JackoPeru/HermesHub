@@ -1,4 +1,5 @@
-Release 0.6.131:
-- Windows: Implementato il menu contestuale al passaggio del mouse sulle chat recenti nella barra laterale (stile ChatGPT).
-- Windows: Il menu a tre puntini consente di accedere a opzioni rapide come Rinomina (tramite finestra di dialogo modale) ed Elimina.
-- Backend Windows: Introdotto il metodo Rename nel ChatArchiveStore per il salvataggio persistente dei nuovi titoli.
+Release 0.6.132:
+- Windows/Android: Slash commands ora caricano dinamicamente le Skills remote dal server Hermes (/v1/skills).
+- Windows/Android: Digitando / nel composer, la tendina mostra sia i comandi locali che tutte le skill del server (es. /manim-video, /obsidian, /github-pr-workflow).
+- Windows: Corretto il posizionamento del popup slash che usciva dallo schermo con finestre piccole.
+- Windows/Android: Le skill remote selezionate inseriscono il comando nel composer permettendo di completare il prompt prima dell'invio.

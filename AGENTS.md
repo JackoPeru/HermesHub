@@ -38,6 +38,17 @@ v0.6.127 Release Hermes Hub 0.6.127 fix token finale stream e reasoning persiste
 
 ## Release Corrente
 
+Hermes Hub 0.6.132 (Dynamic Slash Skills):
+
+Release 0.6.132:
+- Windows/Android: Slash commands ora caricano dinamicamente le Skills remote dal server Hermes (`/v1/skills`).
+- Windows/Android: Digitando `/` nel composer, la tendina mostra sia i comandi locali che tutte le skill del server (es. `/manim-video`, `/obsidian`, `/github-pr-workflow`).
+- Windows: Corretto il posizionamento del popup slash che usciva dallo schermo con finestre piccole (calcolo dinamico dell'offset basato sul numero di risultati).
+- Windows/Android: Le skill remote selezionate inseriscono il comando nel composer (`InsertText`) permettendo di completare il prompt prima dell'invio.
+- Windows/Android: Aggiunto filtro per descrizione nelle slash commands, non solo per nome e titolo.
+- Asset release attesi: Android APK `HermesHub-0.6.132-android.apk`, Windows MSIX `NemoclawChat.Windows_0.6.132.0_x64.msix`, Linux Gateway `HermesHub-0.6.132-linux-gateway.tar.gz`.
+- Release bump: Windows/AdminBridge `0.6.132`, Android `versionName 0.6.132`, `versionCode 137`.
+
 Hermes Hub 0.6.131 (Chat Context Menu):
 
 Release 0.6.131:

@@ -64,7 +64,8 @@ public sealed partial class HomePage : Page
 
     private Popup? _slashPopup;
     private ListView? _slashList;
-    private readonly List<SlashCommand> _slashCommands;
+    private List<SlashCommand> _slashCommands;
+    private bool _remoteSkillsLoaded;
 
     private MediaCapture? _mediaCapture;
     private bool _isRecordingVoiceNote;
@@ -129,6 +130,34 @@ public sealed partial class HomePage : Page
     {
         BuildSlashPopup();
         UpdateContextMeter();
+        _ = LoadRemoteSkillsAsync();
+    }
+
+    private async Task LoadRemoteSkillsAsync()
+    {
+        if (_remoteSkillsLoaded) return;
+        _remoteSkillsLoaded = true;
+        try
+        {
+            var settings = AppSettingsStore.Load();
+            var skills = await GatewayService.GetSkillsAsync(settings);
+            if (skills.Count == 0) { _remoteSkillsLoaded = false; return; }
+
+            var existing = new HashSet<string>(_slashCommands.Select(c => c.Display), StringComparer.OrdinalIgnoreCase);
+            foreach (var s in skills)
+            {
+                var display = $"/{s.Name}";
+                if (existing.Contains(display)) continue;
+                var catTitle = string.IsNullOrWhiteSpace(s.Category) ? "Skill" : System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(s.Category.Replace('-', ' '));
+                _slashCommands.Add(new SlashCommand(display, catTitle, s.Description, SlashAction.InsertText));
+                existing.Add(display);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[HomePage] LoadRemoteSkills error: {ex.Message}");
+            _remoteSkillsLoaded = false;
+        }
     }
 
     private async void Send_Click(object sender, RoutedEventArgs e)
@@ -1814,7 +1843,7 @@ public sealed partial class HomePage : Page
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(6),
             Width = 420,
-            MaxHeight = 320
+            MaxHeight = 360
         };
 
         _slashList = new ListView
@@ -1877,9 +1906,13 @@ public sealed partial class HomePage : Page
         _slashPopup.XamlRoot = XamlRoot;
 
         var q = query.ToLowerInvariant();
+        var needle = q.TrimStart('/');
         var filtered = _slashCommands
-            .Where(c => c.Display.StartsWith(q, StringComparison.OrdinalIgnoreCase) || c.Display.Contains(q.TrimStart('/'), StringComparison.OrdinalIgnoreCase) || c.Title.Contains(q.TrimStart('/'), StringComparison.OrdinalIgnoreCase))
-            .Take(10)
+            .Where(c => c.Display.StartsWith(q, StringComparison.OrdinalIgnoreCase)
+                     || c.Display.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                     || c.Title.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                     || c.Description.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            .Take(12)
             .ToList();
 
         if (filtered.Count == 0)
@@ -1899,9 +1932,17 @@ public sealed partial class HomePage : Page
         try
         {
             var transform = PromptBox.TransformToVisual(this);
-            var prompt = transform.TransformPoint(new Point(0, 0));
-            _slashPopup.HorizontalOffset = prompt.X;
-            _slashPopup.VerticalOffset = prompt.Y - 330;
+            var promptPos = transform.TransformPoint(new Point(0, 0));
+            // Estimate popup height: ~44px per item + 12px padding, capped at MaxHeight 360
+            var estimatedHeight = Math.Min(filtered.Count * 44 + 12, 360);
+            _slashPopup.HorizontalOffset = promptPos.X;
+            _slashPopup.VerticalOffset = promptPos.Y - estimatedHeight - 8;
+
+            // Safety: if offset goes negative (small window), clamp to 4px from top
+            if (_slashPopup.VerticalOffset < 4)
+            {
+                _slashPopup.VerticalOffset = 4;
+            }
         }
         catch
         {
@@ -2008,6 +2049,11 @@ public sealed partial class HomePage : Page
                 break;
             case SlashAction.OpenAbout:
                 Frame?.Navigate(typeof(AboutPage));
+                break;
+            case SlashAction.InsertText:
+                PromptBox.Text = command.Display + " ";
+                PromptBox.SelectionStart = PromptBox.Text.Length;
+                PromptBox.Focus(FocusState.Programmatic);
                 break;
         }
     }
@@ -2527,7 +2573,8 @@ internal enum SlashAction
     PromptVisual,
     PromptResearch,
     PromptWeb,
-    PromptImage
+    PromptImage,
+    InsertText
 }
 
 internal sealed record SlashCommand(string Display, string Title, string Description, SlashAction Action);
