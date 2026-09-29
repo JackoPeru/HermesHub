@@ -299,6 +299,14 @@ internal fun ServerScreen(context: Context, settings: AppSettings) {
     var controlOutput by remember { mutableStateOf("Centro controllo non ancora interrogato.") }
     var logFilter by rememberSaveable { mutableStateOf("") }
     var pendingControlAction by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingMaintenanceAction by remember { mutableStateOf<String?>(null) }
+    val maintenanceLabels = mapOf(
+        "update" to "Aggiorna",
+        "rollback" to "Ripristina versione",
+        "backup" to "Salva backup",
+        "restore" to "Ripristina backup",
+        "diagnostic" to "Diagnostica"
+    )
 
     LaunchedEffect(settings) {
         snapshot = loadServerSnapshot(context, settings, loadGatewaySecret(context))
@@ -344,7 +352,7 @@ internal fun ServerScreen(context: Context, settings: AppSettings) {
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(onClick = {
-                            val error = validateHttpUrl(settings.gatewayUrl, "Hermes API URL")
+                            val error = validateHttpUrl(settings.gatewayUrl, "Indirizzo server Hermes")
                             if (error != null) {
                                 snapshot = snapshot.copy(statusMessage = error)
                                 return@Button
@@ -390,7 +398,7 @@ internal fun ServerScreen(context: Context, settings: AppSettings) {
                     }
                     SettingsField("Filtro log", logFilter, { logFilter = it })
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("update", "rollback", "backup", "restore", "diagnostic").forEach { operation -> Button(onClick = { scope.launch { controlOutput = runCatching { postJson("${settings.gatewayUrl.trimEnd('/')}/hub/server/maintenance", JSONObject().put("operation", operation), loadGatewaySecret(context), allowCompatAuth = false).second }.getOrElse { it.message ?: "Errore" } } }) { Text(operation) } }
+                        listOf("update", "rollback", "backup", "restore", "diagnostic").forEach { operation -> Button(onClick = { pendingMaintenanceAction = operation }) { Text(maintenanceLabels[operation] ?: operation) } }
                     }
                     SelectionContainer { Text(controlOutput, color = AppColors.Muted, fontSize = 11.sp) }
                 }
@@ -458,6 +466,17 @@ internal fun ServerScreen(context: Context, settings: AppSettings) {
             text = { Text("Eseguire $action su $service? Le sessioni attive possono interrompersi.", color = AppColors.Muted) },
             confirmButton = { Button(onClick = { pendingControlAction = null; scope.launch { controlOutput = runCatching { postJson("${settings.gatewayUrl.trimEnd('/')}/hub/server/action", JSONObject().put("service", service).put("action", action), loadGatewaySecret(context), allowCompatAuth = false).second }.getOrElse { it.message ?: "Errore" } } }) { Text("Conferma") } },
             dismissButton = { Button(onClick = { pendingControlAction = null }) { Text("Annulla") } }
+        )
+    }
+
+    pendingMaintenanceAction?.let { operation ->
+        AlertDialog(
+            onDismissRequest = { pendingMaintenanceAction = null },
+            containerColor = AppColors.Surface,
+            title = { Text("Conferma ${maintenanceLabels[operation] ?: operation}", color = Color.White) },
+            text = { Text("Eseguire \"${maintenanceLabels[operation] ?: operation}\" sul server? Update, rollback e restore possono interrompere il servizio.", color = AppColors.Muted) },
+            confirmButton = { Button(onClick = { pendingMaintenanceAction = null; scope.launch { controlOutput = runCatching { postJson("${settings.gatewayUrl.trimEnd('/')}/hub/server/maintenance", JSONObject().put("operation", operation), loadGatewaySecret(context), allowCompatAuth = false).second }.getOrElse { it.message ?: "Errore" } } }) { Text("Conferma") } },
+            dismissButton = { Button(onClick = { pendingMaintenanceAction = null }) { Text("Annulla") } }
         )
     }
 }

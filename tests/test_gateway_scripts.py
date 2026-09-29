@@ -78,6 +78,18 @@ def bash_path(bash: str, path: Path) -> str:
     return f"/{drive[0].lower()}{resolved.as_posix()[2:]}"
 
 
+def bash_path_preserving_symlink(bash: str, path: Path) -> str:
+    """Convert an absolute Windows path for Git Bash without resolving symlinks."""
+    del bash
+    absolute = path.absolute()
+    if os.name != "nt":
+        return str(absolute)
+    drive = absolute.drive
+    if len(drive) != 2 or drive[1] != ":":
+        raise ValueError(f"Git Bash fixture requires a drive-qualified path: {absolute}")
+    return f"/{drive[0].lower()}{absolute.as_posix()[2:]}"
+
+
 def load_patcher():
     spec = importlib.util.spec_from_file_location("hermes_gateway_patcher", PATCHER_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -96,6 +108,157 @@ class GatewayScriptTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.patcher = load_patcher()
+
+
+    def test_launcher_resolves_release_package_through_symlink_and_keeps_override(self):
+        bash = find_bash()
+        if not bash:
+            self.skipTest("bash is required for the launcher symlink check")
+
+        launcher = (SCRIPTS / "hermes-hub-linux.sh").read_text(encoding="utf-8")
+        lines = launcher.splitlines()
+        setup_start = lines.index('SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"')
+        setup_end = lines.index('export HERMES_HUB_GATEWAY_PACKAGE="${HERMES_HUB_GATEWAY_PACKAGE:-$SCRIPT_DIR}"')
+        setup = "\n".join(lines[setup_start : setup_end + 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_dir = root / "release"
+            launch_dir = root / "bin"
+            override_dir = root / "staged-package"
+            release_dir.mkdir()
+            launch_dir.mkdir()
+            override_dir.mkdir()
+            real_launcher = release_dir / "hermes-hub-linux.sh"
+            alias = launch_dir / "hermes-hub-linux"
+            real_launcher.write_text(
+                f"#!/usr/bin/env bash\nset -euo pipefail\n{setup}\nprintf '%s\\n' \"$SCRIPT_DIR\" \"$HERMES_HUB_GATEWAY_PACKAGE\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            environment = os.environ.copy()
+            environment["MSYS"] = "winsymlinks:sys"
+            environment.pop("HERMES_HUB_GATEWAY_PACKAGE", None)
+            symlink = subprocess.run(
+                [
+                    bash,
+                    "-c",
+                    'ln -s -- "$1" "$2"',
+                    "_",
+                    bash_path(bash, real_launcher),
+                    bash_path_preserving_symlink(bash, alias),
+                ],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            if symlink.returncode != 0:
+                self.skipTest(f"symlink creation is unavailable: {symlink.stderr.strip()}")
+            resolved_release = bash_path(bash, release_dir)
+
+            default = subprocess.run(
+                [bash, bash_path_preserving_symlink(bash, alias)],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(0, default.returncode, default.stderr)
+            self.assertEqual([resolved_release, resolved_release], default.stdout.splitlines())
+
+            override = bash_path(bash, override_dir)
+            environment["HERMES_HUB_GATEWAY_PACKAGE"] = override
+            overridden = subprocess.run(
+                [bash, bash_path_preserving_symlink(bash, alias)],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(0, overridden.returncode, overridden.stderr)
+            self.assertEqual([resolved_release, override], overridden.stdout.splitlines())
+
+    def test_modular_openai_routes_add_native_events_idempotently(self):
+        source = textwrap.dedent(
+            '''
+            class _ResponsesStream:
+                async def emit_status(self, payload):
+                    pass
+
+                # queue tag -> (method name, payload adapter)
+                _TAG_HANDLERS = {}
+
+                async def dispatch(self, item):
+                    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                        tag, payload = item
+                        await self.flush_batch()
+                        handler = self._TAG_HANDLERS.get(tag)
+                        if handler is not None:
+                            method, adapt = handler
+                            await getattr(self, method)(adapt(payload))
+
+            class _OpenAIRoutes:
+                async def write_chat(self, response, stream_q):
+                    try:
+                        async for delta in stream_q:
+                            if delta is None:
+                                break
+                            elif isinstance(delta, tuple) and len(delta) == 2 and delta[0] == "__reasoning__":
+                                pass
+                    except Exception:
+                        pass
+
+                async def write_responses(self, st, stream_q):
+                    try:
+                        await st.emit_created()
+                    except Exception:
+                        pass
+
+                async def _handle_chat_completions(self, request):
+                    if stream:
+                        def _on_tool_complete(tool_call_id, function_name, function_args, function_result):
+                            pass
+
+                        # tool_progress_callback deliberately NOT wired: it would duplicate the structured
+                        # start/complete callbacks (which carry the tool_call id).
+                        agent_task, agent_ref = self._spawn_stream_agent(
+                            _stream_q, on_done=end_stream_run, tool_start_callback=_on_tool_start,
+                            tool_complete_callback=_on_tool_complete, approval_notify_callback=approval_notify,
+                            approval_session_key=completion_id, **run_kwargs)
+
+                async def _handle_responses(self, request):
+                    if stream:
+                        def _on_tool_progress(event_type, name, preview, args, **kwargs):
+                            return  # structured start/complete callbacks carry the call id; progress ignored
+
+                        def _on_tool_start(tool_call_id, function_name, function_args):
+                            _stream_q.put_threadsafe(("__tool_started__", {
+                                "tool_call_id": tool_call_id, "name": function_name,
+                                "arguments": function_args or {}}))
+
+                        def _on_tool_complete(tool_call_id, function_name, function_args, function_result):
+                            _stream_q.put_threadsafe(("__tool_completed__", {
+                                "tool_call_id": tool_call_id, "name": function_name,
+                                "arguments": function_args or {}, "result": function_result}))
+            '''
+        )
+
+        patched, changes = self.patcher._patch_modular_openai_routes(source)
+        compile(patched, "<modular-openai-routes>", "exec")
+        self.assertIn('"type": "hermes.native.protocol"', patched)
+        self.assertIn('tag == "__hermes_raw_event__"', patched)
+        self.assertIn('delta[0] == "__hermes_raw_event__"', patched)
+        self.assertIn('"event": "tool.started"', patched)
+        self.assertIn('"event": "tool.completed"', patched)
+        self.assertTrue(any("reasoning" in change for change in changes))
+
+        second_pass, second_changes = self.patcher._patch_modular_openai_routes(patched)
+        self.assertEqual(patched, second_pass)
+        self.assertEqual([], second_changes)
 
     def test_auto_update_timer_runs_every_two_minutes_and_restarts_gateway(self):
         timer = (SCRIPTS / "hermes-hub-linux-update.timer").read_text(encoding="utf-8")
@@ -1523,6 +1686,8 @@ class GatewayScriptTests(unittest.TestCase):
         real_python = Path(sys.executable)
         python_wrapper = bin_dir / "python"
         python_wrapper.write_text(f'#!/usr/bin/env bash\nif [ "$1" = "-m" ] && [ "${{2:-}}" = "pip" ]; then exit 0; fi\nexec "{real_python}" "$@"\n', encoding="utf-8")
+        python3_wrapper = bin_dir / "python3"
+        python3_wrapper.write_text(f'#!/usr/bin/env bash\nif [ "$1" = "-m" ] && [ "${{2:-}}" = "pip" ]; then exit 0; fi\nexec "{real_python}" "$@"\n', encoding="utf-8")
         hermes = bin_dir / "hermes"
         hermes.write_text("#!/usr/bin/env bash\necho candidate\n", encoding="utf-8")
         curl = bin_dir / "curl"
@@ -1548,7 +1713,7 @@ class GatewayScriptTests(unittest.TestCase):
             [ "$FAKE_FAIL_RESTART_ON" = "$count" ] && exit 1
             exit 0
             """), encoding="utf-8")
-        for executable in (python_wrapper, hermes, curl, systemctl):
+        for executable in (python_wrapper, python3_wrapper, hermes, curl, systemctl):
             executable.chmod(0o755)
         counter_dir = root / "counters"
         counter_dir.mkdir()
@@ -1700,6 +1865,53 @@ class GatewayScriptTests(unittest.TestCase):
             state = json.loads((fixture["home"] / "hub_gateway_runtime.json").read_text(encoding="utf-8"))
             self.assertEqual("rollback_failed", state["status"])
             self.assertIn("restart during rollback", state["failure"]["reason"])
+
+
+    def test_jarvis_stt_emits_single_final_transcript_without_partial_streaming(self):
+        patched, _ = self.patcher._patch_text(UPSTREAM_GATEWAY_FIXTURE.read_text(encoding="utf-8"))
+        transcribe_start = patched.index("def _hermes_hub_transcribe_file")
+        transcribe_block = patched[
+            transcribe_start:patched.index(
+                "def _hermes_hub_cached_hardware_snapshot", transcribe_start
+            )
+        ]
+        self.assertIn(
+            'return "".join(segment.text for segment in segments).strip()', transcribe_block
+        )
+        self.assertNotIn("yield", transcribe_block)
+        self.assertNotIn("partial", transcribe_block)
+        self.assertNotIn("overlap", transcribe_block)
+        handler_start = patched.index("async def _handle_audio_transcriptions")
+        handler_block = patched[
+            handler_start:patched.index("async def _handle_audio_speech", handler_start)
+        ]
+        self.assertEqual(
+            1, handler_block.count('web.json_response({"text": result_text})')
+        )
+        self.assertNotIn("StreamResponse", handler_block)
+        self.assertNotIn("partial", handler_block)
+        self.assertNotIn("overlap", handler_block)
+        self.assertNotIn("yield", handler_block)
+        self.assertIn("max(1, min(10", handler_block)
+
+    def test_streaming_tts_uses_framed_wav_segments_with_plain_wav_fallback(self):
+        patched, _ = self.patcher._patch_text(UPSTREAM_GATEWAY_FIXTURE.read_text(encoding="utf-8"))
+        self.assertIn("# HERMES_HUB_STREAMING_TTS_V1", patched)
+        handler_start = patched.index("async def _handle_audio_speech")
+        handler_block = patched[
+            handler_start:patched.index("def _hermes_hub_preload_kokoro", handler_start)
+        ]
+        self.assertIn(
+            '"Content-Type": "application/vnd.hermes.framed-wav"', handler_block
+        )
+        self.assertIn('"X-Hermes-Audio-Stream": "framed-wav-v1"', handler_block)
+        self.assertIn('body.get("stream") is True', handler_block)
+        self.assertIn(
+            'return web.Response(body=first_audio, content_type="audio/wav")', handler_block
+        )
+        self.assertIn('len(first_audio).to_bytes(4, "big")', handler_block)
+        self.assertIn('await response.write((0).to_bytes(4, "big"))', handler_block)
+        self.assertIn("for chunk in chunks[1:]:", handler_block)
 
 
 if __name__ == "__main__":
