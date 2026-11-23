@@ -5023,19 +5023,31 @@ def _patch_bot_profiles_v1(text: str) -> tuple[str, list[str]]:
             else:
                 changed = False
         else:
-            final_endpoint = (
-                '    ("artifact_download", ("GET", '
-                '"/v1/artifacts/download/{artifact_id}")))\n'
-            )
-            if text.count(final_endpoint) != 1:
-                raise PatchError("Patch anchor not found: Hermes Hub bot endpoint capabilities v1")
-            replacement = (
-                '    ("artifact_download", ("GET", '
-                '"/v1/artifacts/download/{artifact_id}")),\n'
-                + modern_endpoint_block
-                + "\n)\n"
-            )
-            text = text.replace(final_endpoint, replacement, 1)
+            # Le versioni recenti dell'agente cambiano l'ultima voce della
+            # tupla: troviamo la parentesi di chiusura vera invece di
+            # dipendere da una riga specifica.
+            start = text.index("_CAPABILITY_ENDPOINTS = (")
+            i = text.index("(", start)
+            depth = 0
+            quote = None
+            while i < len(text):
+                ch = text[i]
+                if quote:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "'\"":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            text = text[:i] + ",\n" + modern_endpoint_block + "\n" + text[i:]
             changed = True
     else:
         raise PatchError("Patch anchor not found: Hermes Hub bot endpoint capabilities v1")
@@ -9077,6 +9089,30 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
                 '                for api_key in accepted_api_keys\n'
                 '            ):\n',
                 "profile-aware auth compare hermes hub key aliases",
+            )
+        elif (
+            '        expected_key = self._expected_api_key()\n'
+            '        if not expected_key:\n' in text
+            and '            if secrets_match(token, expected_key):\n' in text
+        ):
+            # caafe5389a: auth passata a secrets_match; accettiamo la key
+            # principale piu' gli alias del Hub sul listener default.
+            text, _ = _replace_once(
+                text,
+                '        expected_key = self._expected_api_key()\n',
+                '        expected_key = self._expected_api_key()\n'
+                '        # HERMES_HUB_AUTH_KEY_ALIASES_V3\n'
+                '        accepted_api_keys = (\n'
+                '            [expected_key] if (profile and profile != "default") and expected_key\n'
+                '            else _hermes_hub_api_keys(expected_key)\n'
+                '        )\n',
+                "profile-aware auth aliases v3",
+            )
+            text, _ = _replace_once(
+                text,
+                '            if secrets_match(token, expected_key):\n',
+                '            if any(secrets_match(token, api_key) for api_key in accepted_api_keys):\n',
+                "profile-aware auth compare aliases v3",
             )
         else:
             raise PatchError("Patch anchor not found: auth accept hermes hub key aliases")

@@ -98,6 +98,20 @@ Le impostazioni salvate dall'utente non vanno sovrascritte durante migrazioni o 
 - Il timer deve poter completare download, riavvio e probe entro `TimeoutStartSec`.
 - Non riavviare il server live senza accesso shell e percorso di rollback verificato.
 
+## Compatibilita' agente Hermes e patcher (da ricordare)
+
+- Il gateway e' il pacchetto HermesHub **piu'** il patcher nativo applicato a `~/.hermes/hermes-agent`. Un aggiornamento di hermes-agent puo' cambiare gli anchor e mandare il servizio in crash loop (`ERROR: Patch anchor not found: ...`, riavvio ogni 5s). Se resta un processo orfano sulla porta 8642, dall'esterno sembra ancora "su": controllare sempre `NRestarts` e i log.
+- Agente allineato al 2026-11-23: `caafe5389a` (funzionante col patcher del repo). Ultima versione precedente buona per rollback: `bf0203a794`.
+- Hotfix nel patcher (`scripts/hermes_hub_gateway/adapters/hermes/legacy_patcher.py`, applicato sul server il 2026-11-23, non ancora in una release):
+  1. Endpoint bots in `_CAPABILITY_ENDPOINTS`: non dipende piu' dalla voce finale `artifact_download`; trova la parentesi di chiusura della tupla con uno scanner, perche' le versioni recenti ne cambiano l'ultima voce.
+  2. Auth: ramo dedicato per la `_check_auth` basata su `secrets_match`, che accetta la key principale piu' gli alias Hub (`_hermes_hub_api_keys`) mantenendo l'isolamento dei profili.
+- Procedura per aggiornare hermes-agent:
+  1. Mettere da parte le modifiche del patcher (`git stash push -- ...`), checkout del nuovo commit.
+  2. `PYTHONPATH=/home/matteo python3 /home/matteo/patch-hermes-gateway-native.py`, correggendo ogni `Patch anchor not found` (i blocchi gia' applicati sono idempotenti).
+  3. Riavviare `hermes-hub` e verificare: `NRestarts=0`, caps 200, `/v1/hub/{bots,state,hardware}`, creazione/chiusura sessione Jarvis (201/200), chat reale.
+  4. Rollback di sicurezza a `bf0203a794`. Rimuovere eventuali `.git/hermes-update.lock` rimasti da update interrotti.
+- Mai `systemctl unmask` su un'unita' mascherata con file reale: `hermes-tabby` era mascherata con l'originale in `/etc/systemd/system/hermes-tabby.service.masked`; `unmask` ha cancellato l'unita'. Ricrearla dal `.masked` o dal backup in `/opt/hermes/backups/pre-qwen38-vision-switch-2026-09-29/hermes-tabby.service`.
+
 ## Progetti
 
 - Windows: `src/NemoclawChat.Windows`
