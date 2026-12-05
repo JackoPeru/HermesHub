@@ -24,6 +24,7 @@ internal class MetaWearablesSetupBridgeImpl : MetaWearablesSetupBridge {
     private var devicesMonitor: Job? = null
     private val deviceMetadataMonitors = mutableMapOf<DeviceIdentifier, Job>()
     private var permissionLauncher: ActivityResultLauncher<Permission>? = null
+    private var pendingPermissionLabel = "fotocamera"
     private var statusCallback: ((String) -> Unit)? = null
     private var registrationStatus = "In attesa"
     private val deviceStatuses = linkedMapOf<DeviceIdentifier, String>()
@@ -32,7 +33,10 @@ internal class MetaWearablesSetupBridgeImpl : MetaWearablesSetupBridge {
         statusCallback = onStatus
         permissionLauncher = activity.registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
             val value = result.getOrDefault(PermissionStatus.Denied)
-            onStatus(if (value == PermissionStatus.Granted) "Permesso fotocamera occhiali concesso." else "Permesso fotocamera occhiali negato.")
+            onStatus(
+                if (value == PermissionStatus.Granted) "Permesso $pendingPermissionLabel occhiali concesso."
+                else "Permesso $pendingPermissionLabel occhiali negato."
+            )
         }
         try {
             MetaWearablesRuntime.initialize(activity.applicationContext)
@@ -108,6 +112,7 @@ internal class MetaWearablesSetupBridgeImpl : MetaWearablesSetupBridge {
             if (current.getOrNull() == PermissionStatus.Granted) {
                 statusCallback?.invoke("Permesso $label occhiali gia concesso.")
             } else {
+                pendingPermissionLabel = label
                 launcher.launch(permission)
             }
         }
