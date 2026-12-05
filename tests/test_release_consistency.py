@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.6.342"
-EXPECTED_ANDROID_VERSION_CODE = 346
+EXPECTED_VERSION = "0.6.343"
+EXPECTED_ANDROID_VERSION_CODE = 347
 
 
 def read(relative_path: str) -> str:
@@ -293,7 +293,10 @@ class ReleaseConsistencyTests(unittest.TestCase):
             'com.meta.wearable.mwdat.DAM_ENABLED" android:value="false"',
         ):
             self.assertIn(required_dat_manifest_entry, android_manifest)
-        self.assertIn("Wearables.checkPermissionStatus(Permission.CAMERA)", dat_frame_source)
+        self.assertIn("Permission.CAMERA", dat_frame_source)
+        self.assertIn("Permission.MICROPHONE", dat_frame_source)
+        self.assertIn("AudioCodec.PCM", dat_frame_source)
+        self.assertIn("createdStream.audioStream.collect", dat_frame_source)
         self.assertIn("createdStream.errorStream.collect", dat_frame_source)
         self.assertNotIn("error != StreamError.STREAM_ERROR", dat_frame_source)
         # Il filtro non deve piu scartare in silenzio occhiali connessi: accetta
@@ -305,7 +308,7 @@ class ReleaseConsistencyTests(unittest.TestCase):
         self.assertIn("DeviceSessionState.PAUSED", dat_frame_source)
         self.assertIn("streamGeneration", dat_frame_source)
         self.assertIn("operationMutex.withLock", dat_frame_source)
-        self.assertIn("oldSession.removeStream()", dat_frame_source)
+        self.assertIn("oldSession.removeCamera()", dat_frame_source)
         self.assertIn("withTimeout(STREAM_READY_TIMEOUT_MILLIS)", dat_frame_source)
         self.assertIn("StreamState.STREAMING", dat_frame_source)
         self.assertIn("Wearables.registrationState.first", dat_frame_source)
@@ -324,6 +327,8 @@ class ReleaseConsistencyTests(unittest.TestCase):
         )
         self.assertIn("routeVoiceBluetooth(context, false)", jarvis_controller)
         self.assertNotIn("routeVoiceBluetooth(context, true)", jarvis_controller)
+        self.assertIn("captureVoiceUtteranceFromPcm", jarvis_controller)
+        self.assertIn("glassesAudioChannel", jarvis_controller)
         self.assertIn("FRAME_SOURCE_START_TIMEOUT_MILLIS = 60_000L", jarvis_controller)
         meta_dat_root = ROOT / "src/NemoclawChat.Android/app/src/metaDat/java"
         initialize_callers = sorted(

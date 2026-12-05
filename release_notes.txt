@@ -1,8 +1,11 @@
-Hermes Hub 0.6.342 (Jarvis: risposte sempre)
+Hermes Hub 0.6.343 (Jarvis: camera e microfono dagli occhiali)
 
-- Rimosso il vincolo JSON che il modello locale a volte chiudeva con un oggetto vuoto, causando errori intermittenti.
-- Se il modello risponde con un JSON vuoto, Jarvis riprova da solo una volta: niente piu' 502 casuali.
-- Verifica ripetuta sul server: cinque turni consecutivi riusciti, circa 5 secondi ciascuno.
-- Suite python e Android verdi, consistency 28/28.
+- Meta Wearables DAT aggiornato da 0.8.0 a 1.1.0.
+- Jarvis usa insieme camera e microfono degli occhiali: il PCM arriva dallo stream DAT a 16 kHz mono, senza HFP durante la visione.
+- La voce di Jarvis (VAD e trascrizione) legge il PCM degli occhiali invece del microfono del telefono.
+- Setup Meta: nuovo pulsante "Consenti microfono occhiali"; servono sia il permesso fotocamera sia quello microfono.
+- Wake word: HFP resta solo con Jarvis chiuso e viene spento prima di aprire la camera.
+- Manager: VRAM attribuita a hermes-strata e rispetto di voice.enabled=false.
+- Nota: l'audio in-stream DAT e' ancora dev-beta, richiede l'approvazione Audio Streaming/Speech nel Developer Center e non e' stato provato su occhiali reali in questa release.
 
-Asset: HermesHub-0.6.342-android.apk (Android, versionCode 346), NemoclawChat.Windows_0.6.342.0_x64.msix (x64) e HermesHub-0.6.342-linux-gateway.tar.gz (gateway server), ognuno con il sidecar .sha256 nella release.
+Asset: HermesHub-0.6.343-android.apk (Android, versionCode 347), NemoclawChat.Windows_0.6.343.0_x64.msix (x64) e HermesHub-0.6.343-linux-gateway.tar.gz (gateway server), ognuno con il sidecar .sha256 nella release.

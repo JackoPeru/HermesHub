@@ -58,8 +58,8 @@ android {
         applicationId = "com.nemoclaw.chat"
         minSdk = if (enableMetaDat) 29 else 26
         targetSdk = 36
-        versionCode = 346
-        versionName = "0.6.342"
+        versionCode = 347
+        versionName = "0.6.343"
         resConfigs("en", "it")
         buildConfigField("boolean", "META_DAT_ENABLED", enableMetaDat.toString())
         // Nessuna chiave API nel BuildConfig: la release APK non contiene
@@ -167,9 +167,9 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("com.squareup.okhttp3:logging-interceptor:5.3.2")
     if (enableMetaDat) {
-        implementation("com.meta.wearable:mwdat-core:0.8.0")
-        implementation("com.meta.wearable:mwdat-camera:0.8.0")
-        implementation("com.meta.wearable:mwdat-mockdevice:0.8.0")
+        implementation("com.meta.wearable:mwdat-core:1.1.0")
+        implementation("com.meta.wearable:mwdat-camera:1.1.0")
+        implementation("com.meta.wearable:mwdat-mockdevice:1.1.0")
     }
 }
 

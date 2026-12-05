@@ -777,24 +777,33 @@ internal suspend fun awaitWakePhrase(
     wakePhrase: String,
     sensitivity: Float = 1.0f
 ) {
-    while (coroutineContext.isActive) {
-        try {
-            val file = captureVoiceUtterance(context, sensitivity) ?: continue
-            recordWakeListen(context, file.length() / (16000L * 2L))
-            val transcript = try {
-                transcribeVoiceFile(settings, apiKey, file).trim()
-            } finally {
-                file.delete()
+    // Senza sessione DAT attiva la via per il microfono degli occhiali e' HFP.
+    // Jarvis disattiva HFP prima di aprire la camera, quindi le due modalita'
+    // non si contendono il link.
+    runCatching { routeVoiceBluetooth(context, true) }
+    kotlinx.coroutines.delay(600)
+    try {
+        while (coroutineContext.isActive) {
+            try {
+                val file = captureVoiceUtterance(context, sensitivity) ?: continue
+                recordWakeListen(context, file.length() / (16000L * 2L))
+                val transcript = try {
+                    transcribeVoiceFile(settings, apiKey, file).trim()
+                } finally {
+                    file.delete()
+                }
+                if (stripWakePhrase(transcript, wakePhrase) != null) {
+                    recordWakeActivation(context)
+                    return
+                }
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                kotlinx.coroutines.delay(2_000)
             }
-            if (stripWakePhrase(transcript, wakePhrase) != null) {
-                recordWakeActivation(context)
-                return
-            }
-        } catch (ex: CancellationException) {
-            throw ex
-        } catch (_: Exception) {
-            kotlinx.coroutines.delay(2_000)
         }
+    } finally {
+        runCatching { routeVoiceBluetooth(context, false) }
     }
 }
 
@@ -903,6 +912,80 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
 
     if (!heardVoice || pcm.size() < VoiceSampleRate / 4) return@withContext null
     val file = File(context.cacheDir, "voice-call-${System.currentTimeMillis()}.wav")
+    writePcmWav(file, pcm.toByteArray(), VoiceSampleRate)
+    file
+}
+
+/**
+ * Stessa VAD di captureVoiceUtterance, ma legge il PCM in-stream degli
+ * occhiali (DAT AudioCodec.PCM 16 kHz mono) invece del microfono del telefono.
+ */
+internal suspend fun captureVoiceUtteranceFromPcm(
+    context: Context,
+    sensitivity: Float = 1.0f,
+    frames: kotlinx.coroutines.channels.ReceiveChannel<ByteArray>
+): File? = withContext(Dispatchers.IO) {
+    // Il canale resta aperto tra i turni: scarta il PCM accumulato durante
+    // TTS e risposta precedente, altrimenti la nuova VAD parte da audio vecchio.
+    while (frames.tryReceive().isSuccess) { }
+    val preRoll = ArrayDeque<ByteArray>(VoicePreRollFrames)
+    val pcm = ByteArrayOutputStream(VoiceSampleRate * 2 * 8)
+    var noiseFloor = 8.0
+    var triggerFrames = 0
+    var observedFrames = 0
+    var maxObservedRms = 0.0
+    var speechStartedAt = 0L
+    var lastVoiceAt = 0L
+    var heardVoice = false
+
+    while (coroutineContext.isActive) {
+        val chunk = kotlinx.coroutines.withTimeoutOrNull(5_000) {
+            frames.receiveCatching().getOrNull()
+        } ?: break
+        if (chunk.isEmpty()) continue
+        val rms = pcmRms(chunk)
+        val peak = pcmPeak(chunk)
+        observedFrames++
+        maxObservedRms = max(maxObservedRms, rms)
+        val threshold = wakeVoiceThreshold(noiseFloor, sensitivity)
+        val peakThreshold = (noiseFloor * 10.0 + 80.0).coerceIn(100.0, 12_000.0)
+        val voiced = rms >= threshold || peak >= peakThreshold
+        val now = System.currentTimeMillis()
+
+        if (!heardVoice) {
+            preRoll.addLast(chunk)
+            while (preRoll.size > VoicePreRollFrames) preRoll.removeFirst()
+            if (observedFrames <= VoicePreRollFrames) {
+                noiseFloor = if (observedFrames == 1) rms else noiseFloor * 0.82 + rms * 0.18
+                continue
+            }
+            if (voiced) {
+                triggerFrames++
+            } else {
+                triggerFrames = max(0, triggerFrames - 1)
+                noiseFloor = noiseFloor * 0.92 + min(rms, threshold) * 0.08
+            }
+            if (triggerFrames >= 2) {
+                heardVoice = true
+                speechStartedAt = now
+                lastVoiceAt = now
+                preRoll.forEach { pcm.write(it) }
+                preRoll.clear()
+            }
+            if (observedFrames >= 250 && maxObservedRms < 1.5) {
+                error("Gli occhiali non stanno inviando audio.")
+            }
+            continue
+        }
+
+        pcm.write(chunk)
+        if (voiced) lastVoiceAt = now
+        if (now - speechStartedAt >= VoiceMaxUtteranceMillis) break
+        if (now - speechStartedAt >= 320 && now - lastVoiceAt >= VoiceEndSilenceMillis) break
+    }
+
+    if (!heardVoice || pcm.size() < VoiceSampleRate / 4) return@withContext null
+    val file = File(context.cacheDir, "glasses-call-${System.currentTimeMillis()}.wav")
     writePcmWav(file, pcm.toByteArray(), VoiceSampleRate)
     file
 }

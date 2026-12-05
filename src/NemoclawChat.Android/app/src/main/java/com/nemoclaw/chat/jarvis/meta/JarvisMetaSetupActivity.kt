@@ -76,6 +76,12 @@ internal class JarvisMetaSetupActivity : ComponentActivity() {
                             shape = RoundedCornerShape(20.dp)
                         ) { Text("Consenti fotocamera occhiali") }
                         Button(
+                            onClick = { bridge?.requestMicrophonePermission() },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = bridge != null,
+                            shape = RoundedCornerShape(20.dp)
+                        ) { Text("Consenti microfono occhiali") }
+                        Button(
                             onClick = { bridge?.openDatGlassesAppUpdate(this@JarvisMetaSetupActivity) },
                             modifier = Modifier.fillMaxWidth(),
                             enabled = bridge != null,

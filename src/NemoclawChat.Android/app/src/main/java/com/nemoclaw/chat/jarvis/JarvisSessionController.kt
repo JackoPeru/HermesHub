@@ -6,6 +6,7 @@ import androidx.core.content.ContextCompat
 import com.nemoclaw.chat.AppSettings
 import com.nemoclaw.chat.VoiceTurnController
 import com.nemoclaw.chat.captureVoiceUtterance
+import com.nemoclaw.chat.captureVoiceUtteranceFromPcm
 import com.nemoclaw.chat.loadVoiceProfile
 import com.nemoclaw.chat.routeVoiceBluetooth
 import com.nemoclaw.chat.synthesizeAndPlayVoiceStream
@@ -52,6 +53,8 @@ internal object JarvisSessionController {
     private var startupJob: Job? = null
     private var frameUploadJob: Job? = null
     private var frameUploadChannel: Channel<SampledFrame>? = null
+    private var glassesAudioChannel: Channel<ByteArray>? = null
+    private var glassesAudioJob: Job? = null
     private var speechJob: Job? = null
     private var source: JarvisFrameSource? = null
     private var preferPhoneDebug = false
@@ -242,7 +245,7 @@ internal object JarvisSessionController {
                 initiativeMode = remote.mode,
                 visionActive = !remote.viewPaused,
                 deviceStatus = frameSource.label,
-                audioRoute = "Microfono telefono",
+                audioRoute = if (frameSource.providesAudio) "Microfono occhiali (DAT)" else "Microfono telefono",
                 gatewayStatus = "Raggiungibile",
                 singleModel = remoteCapabilities.singleModel,
                 fastModelAvailable = remoteCapabilities.fastModelConfigured,
@@ -283,6 +286,7 @@ internal object JarvisSessionController {
                 delay(FRAME_SOURCE_RETRY_DELAY_MILLIS * attempt)
             }
             val candidate = JarvisFrameSourceFactory.create(context, preferPhoneDebug)
+            attachAudio(candidate)
             try {
                 withTimeout(FRAME_SOURCE_START_TIMEOUT_MILLIS) {
                     candidate.start(
@@ -296,10 +300,12 @@ internal object JarvisSessionController {
                 return candidate
             } catch (cancelled: CancellationException) {
                 runCatching { candidate.stop() }
+                detachAudio()
                 throw cancelled
             } catch (error: Throwable) {
                 lastError = error
                 runCatching { candidate.stop() }
+                detachAudio()
                 _state.value = _state.value.copy(error = error.message?.take(300))
             }
         }
@@ -329,6 +335,7 @@ internal object JarvisSessionController {
                 reconnectAttempts++
                 delay(FRAME_SOURCE_RETRY_DELAY_MILLIS)
                 val candidate = JarvisFrameSourceFactory.create(context, preferPhoneDebug)
+                attachAudio(candidate)
                 val recovered = try {
                     withTimeout(FRAME_SOURCE_START_TIMEOUT_MILLIS) {
                         candidate.start(
@@ -339,9 +346,11 @@ internal object JarvisSessionController {
                     true
                 } catch (cancelled: CancellationException) {
                     runCatching { candidate.stop() }
+                    detachAudio()
                     throw cancelled
                 } catch (retryError: Throwable) {
                     runCatching { candidate.stop() }
+                    detachAudio()
                     reportError(retryError)
                     false
                 }
@@ -363,6 +372,26 @@ internal object JarvisSessionController {
                 refreshNotification(context)
             }
         }
+    }
+
+    private fun attachAudio(frameSource: JarvisFrameSource) {
+        glassesAudioJob?.cancel()
+        glassesAudioChannel?.close()
+        glassesAudioJob = null
+        glassesAudioChannel = null
+        if (!frameSource.providesAudio) return
+        val channel = Channel<ByteArray>(capacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        glassesAudioChannel = channel
+        glassesAudioJob = controllerScope.launch {
+            frameSource.audioFrames?.collect { pcm -> channel.trySend(pcm) }
+        }
+    }
+
+    private fun detachAudio() {
+        glassesAudioJob?.cancel()
+        glassesAudioJob = null
+        glassesAudioChannel?.close()
+        glassesAudioChannel = null
     }
 
     private suspend fun acceptFrame(
@@ -470,7 +499,14 @@ internal object JarvisSessionController {
             }
             var recording: File? = null
             try {
-                val capture = controllerScope.async { captureVoiceUtterance(context) }
+                val capture = controllerScope.async {
+                    val glasses = glassesAudioChannel
+                    if (glasses != null) {
+                        captureVoiceUtteranceFromPcm(context, frames = glasses)
+                    } else {
+                        captureVoiceUtterance(context)
+                    }
+                }
                 VoiceTurnController.job = capture
                 recording = capture.await()
                 if (VoiceTurnController.job === capture) VoiceTurnController.job = null
@@ -628,6 +664,10 @@ internal object JarvisSessionController {
         frameUploadChannel = null
         frameUploadJob?.cancelAndJoin()
         frameUploadJob = null
+        glassesAudioJob?.cancelAndJoin()
+        glassesAudioJob = null
+        glassesAudioChannel?.close()
+        glassesAudioChannel = null
         speechJob?.cancelAndJoin()
         speechJob = null
         sessionJob?.cancelAndJoin()

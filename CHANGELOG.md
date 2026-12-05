@@ -2,6 +2,16 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.343 - 2026-12-05
+
+- Android: Meta Wearables DAT aggiornato da 0.8.0 a 1.1.0.
+- Jarvis: camera e microfono degli occhiali insieme tramite `AudioCodec.PCM` e `Stream.audioStream` (16 kHz mono); niente HFP durante la visione.
+- Jarvis: la VAD e la trascrizione dei turni vocali leggono il PCM degli occhiali invece del microfono del telefono.
+- Setup Meta: aggiunto il permesso `MICROPHONE` degli occhiali accanto a quello della fotocamera.
+- Wake word: HFP resta attivo solo con Jarvis chiuso e viene spento prima di aprire la camera DAT.
+- Manager: VRAM attribuita anche a `hermes-strata.service`; `ensure_voice_up` rispetta `voice.enabled=false`.
+- Nota: l'audio in-stream DAT e' dev-beta e richiede l'approvazione Audio Streaming/Speech nel Developer Center. Questa build non e' ancora stata provata su occhiali reali.
+
 ## 0.6.342 - 2026-11-15
 
 - Jarvis: niente piu' vincolo `json_object` (tabby lo chiudeva con `{"": ""}`) e retry automatico quando il JSON arriva vuoto.

@@ -71,13 +71,15 @@ Le impostazioni salvate dall'utente non vanno sovrascritte durante migrazioni o 
 - Inizializzare Meta Wearables una sola volta per processo tramite `MetaWearablesRuntime`; nessun'altra classe deve chiamare direttamente `Wearables.initialize(...)`.
 - L'inizializzazione deve essere thread-safe e idempotente; `WearablesError.ALREADY_INITIALIZED` indica runtime gia' valido, non un errore di avvio.
 - Configurazione Meta e sessione Jarvis devono condividere lo stesso runtime DAT. Non registrare nuovamente un'app gia' `REGISTERED` e non resettare il runtime durante un normale avvio sessione.
-- Selezionare solo un device DAT con `LinkState.CONNECTED`, verificare `Permission.CAMERA`, creare la sessione con `SpecificDeviceSelector` e aggiungere lo stream solo dopo `DeviceSessionState.STARTED`.
+- Selezionare solo un device DAT con `LinkState.CONNECTED`, verificare `Permission.CAMERA` e `Permission.MICROPHONE`, creare la sessione con `SpecificDeviceSelector` e aggiungere la camera solo dopo `DeviceSessionState.STARTED`.
 - Dichiarare Jarvis attivo solo dopo `StreamState.STREAMING`; monitorare errori e chiusure sia della sessione sia dello stream e propagare una sola causa terminale visibile.
 - Un tap su Avvia deve produrre un solo tentativo deterministico. Vietati loop entra/esci, retry DAT concorrenti e workaround automatici su Bluetooth.
 - Stop, errore e cancellazione devono chiudere nell'ordine: raccolta frame, stream, sessione DAT, job Android, sessione gateway; cleanup ripetuto deve restare sicuro.
-- Non rimuovere da manifest `INTERNET`, `BLUETOOTH`, `BLUETOOTH_CONNECT`, `CAMERA` o integrazione Meta DAT. Per il percorso camera-only Ray-Ban con DAT 0.8 usare esplicitamente `com.meta.wearable.mwdat.DAM_ENABLED=false`: DAM e' per Display e il suo probe non va avviato su occhiali non-display.
+- Non rimuovere da manifest `INTERNET`, `BLUETOOTH`, `BLUETOOTH_CONNECT`, `CAMERA` o integrazione Meta DAT. Per il percorso camera-only Ray-Ban usare esplicitamente `com.meta.wearable.mwdat.DAM_ENABLED=false`: DAM e' per Display e il suo probe non va avviato su occhiali non-display.
+- DAT 1.1: camera e microfono degli occhiali arrivano insieme con `StreamConfiguration(audioCodec = AudioCodec.PCM(...))` e `Stream.audioStream` (PCM 16 kHz mono). Non usare HFP/SCO durante la sessione camera: su questo firmware chiude lo stream. HFP resta solo per la wake word a Jarvis chiuso e va spento prima di aprire la camera.
+- L'audio in-stream DAT e' ancora dev-beta: richiede `Permission.MICROPHONE` e l'approvazione Audio Streaming/Speech nel Developer Center. Una release con questo percorso non e' verificata su hardware finche' non viene fatto un test reale di camera+audio.
 - `tests/test_release_consistency.py` deve continuare a impedire inizializzazioni DAT multiple e release APK prive di DAT.
-- Evidenza fisica: `0.6.181` testata su Ray-Ban Meta reali; registrazione, avvio, stream video e sessione stabile. Modifiche future al lifecycle DAT richiedono nuovo test su hardware prima della release.
+- Evidenza fisica: `0.6.181` testata su Ray-Ban Meta reali; registrazione, avvio, stream video e sessione stabile. Modifiche future al lifecycle DAT richiedono nuovo test su hardware prima della release. `0.6.343` (DAT 1.1, camera+audio in-stream) non ha ancora questa evidenza: pubblicarla solo come beta/pre-release finche' non viene provata sugli occhiali.
 - Richiedere al DAT `7 FPS`; calcolare cambiamento scena sul piano luminanza e comprimere JPEG solo dopo il campionamento, per ridurre consumo occhiali e telefono.
 - Una nuova immagine non deve cancellare un'inferenza visiva in corso: un worker unico termina il frame attivo e conserva soltanto il frame pendente piu' recente, con cadenza adattiva alla latenza.
 - In `HERMES_JARVIS_SINGLE_MODEL=true`, observer compatto ed escalation condividono un solo semaforo GPU. Il percorso normale deve usare una sola chiamata diretta con prompt Jarvis minimo; `_run_agent` e il system prompt Hermes completo sono riservati a `needs_agent=true`.
@@ -188,6 +190,6 @@ Prima della pubblicazione:
 
 ## Release corrente
 
-Versione corrente: `0.6.342`.
+Versione corrente: `0.6.343`.
 
 

@@ -932,11 +932,11 @@ def _pid_service_owned(pid: int) -> bool:
 
 # Unita' systemd proprietarie dei backend CUDA, per attribuire la VRAM al
 # backend vero invece che al totale (un modello video in Comfy non e' "LLM").
-_LLM_CUDA_UNITS = ("hermes-tabby.service",)
+_LLM_CUDA_UNITS = ("hermes-tabby.service", "hermes-strata.service")
 _MEDIA_CUDA_UNITS = ("hermes-comfyui.service", "hermes-comfyui-direct.service")
 # Pattern cmdline (fallback quando il cgroup non risolve, es. processi figli
 # fuori dalle unit). Ordine: prima LLM, poi media; lowercase entrambi i lati.
-_LLM_CMD_PATTERNS = ("exllamav3", "tabby", "llama-server", "llama_cpp", "llamacpp")
+_LLM_CMD_PATTERNS = ("exllamav3", "tabby", "llama-server", "llama_cpp", "llamacpp", "strata")
 _MEDIA_CMD_PATTERNS = ("comfyui", "comfyui-direct", "comfy_main", "cuda_malloc_async")
 _MODEL_FILE_SUFFIXES = (".gguf", ".safetensors", ".onnx", ".pt", ".bin", ".pth")
 
@@ -2290,6 +2290,8 @@ def _voice_warm_sync() -> str:
 
 async def ensure_voice_up(force_warm: bool = False) -> None:
     """Idempotente, mai solleva: servizi su, modelli scaldati se freddi."""
+    if CONFIG.get("voice", {}).get("enabled", True) is False:
+        return
     for svc in voice_services():
         if not await service_active(svc):
             log.info("voice: starting %s", svc)

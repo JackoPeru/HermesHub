@@ -4,9 +4,12 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.Stream
-import com.meta.wearable.dat.camera.addStream
-import com.meta.wearable.dat.camera.removeStream
+import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.removeCamera
+import com.meta.wearable.dat.camera.types.AudioCodec
+import com.meta.wearable.dat.camera.types.AudioSampleRate
 import com.meta.wearable.dat.camera.types.StreamConfiguration
 import com.meta.wearable.dat.camera.types.StreamError
 import com.meta.wearable.dat.camera.types.StreamState
@@ -44,6 +47,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -53,7 +60,13 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
-    override val label: String = "Ray-Ban Meta (DAT 0.8.0)"
+    override val label: String = "Ray-Ban Meta (DAT 1.1)"
+    override val providesAudio: Boolean = true
+    private val _audioFrames = MutableSharedFlow<ByteArray>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val audioFrames: Flow<ByteArray> = _audioFrames.asSharedFlow()
     private val appContext = context.applicationContext
     private val sdkScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -65,7 +78,9 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
     private val streamGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val rawFrameSampler = FrameSampler()
     private var session: DeviceSession? = null
+    private var camera: Camera? = null
     private var stream: Stream? = null
+    private var audioJob: Job? = null
     private var sessionStateJob: Job? = null
     private var sessionErrorJob: Job? = null
     private var deviceLinkJob: Job? = null
@@ -92,7 +107,7 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
 
         awaitRegistration()
         val deviceId = awaitAvailableDevice()
-        ensureWearableCameraPermission()
+        ensureWearablePermissions()
         ready = CompletableDeferred()
         val created = withContext(Dispatchers.Main.immediate) {
             Wearables.createSession(SpecificDeviceSelector(deviceId)).getOrThrow()
@@ -220,10 +235,13 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
         }
     }
 
-    private suspend fun ensureWearableCameraPermission() {
-        val status = Wearables.checkPermissionStatus(Permission.CAMERA).getOrThrow()
-        check(status == PermissionStatus.Granted) {
-            "Permesso fotocamera degli occhiali mancante. Tocca Configura occhiali Meta e concedilo una sola volta."
+    private suspend fun ensureWearablePermissions() {
+        for (permission in listOf(Permission.CAMERA, Permission.MICROPHONE)) {
+            val status = Wearables.checkPermissionStatus(permission).getOrThrow()
+            check(status == PermissionStatus.Granted) {
+                "Permesso ${permission.name.lowercase()} degli occhiali mancante. " +
+                    "Tocca Configura occhiali Meta e concedilo una sola volta."
+            }
         }
     }
 
@@ -234,18 +252,26 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
         }
         val streamCallbackGeneration = streamGeneration.incrementAndGet()
         withContext(Dispatchers.Main.immediate) {
-            activeSession.addStream(
-                StreamConfiguration(videoQuality = VideoQuality.MEDIUM, frameRate = DAT_FRAME_RATE)
-            ).onSuccess { createdStream ->
+            activeSession.addCamera(
+                StreamConfiguration(
+                    audioCodec = AudioCodec.PCM(
+                        sampleRate = AudioSampleRate.RATE_16000,
+                        numberOfChannels = 1,
+                    ),
+                    videoQuality = VideoQuality.MEDIUM,
+                    frameRate = DAT_FRAME_RATE,
+                )
+            ).onSuccess { createdCamera ->
                 if (!isCurrentStream(callbackGeneration, streamCallbackGeneration) || activeSession.state.value != DeviceSessionState.STARTED) {
-                    runCatching { createdStream.stop() }
-                    sdkScope.launch(Dispatchers.Main.immediate) { runCatching { activeSession.removeStream() } }
+                    runCatching { createdCamera.stop() }
+                    sdkScope.launch(Dispatchers.Main.immediate) { runCatching { activeSession.removeCamera() } }
                     streamStarting.set(false)
                     return@onSuccess
                 }
-                stream = createdStream
-                monitorStream(createdStream, callbackGeneration, streamCallbackGeneration)
-                createdStream.start().onFailure { error, _ ->
+                camera = createdCamera
+                stream = createdCamera.stream
+                monitorStream(createdCamera.stream, callbackGeneration, streamCallbackGeneration)
+                createdCamera.stream.start().onFailure { error, _ ->
                     streamStarting.set(false)
                     deliverStreamFailure(IllegalStateException(error.getLocalizedDescription(appContext)), callbackGeneration, streamCallbackGeneration)
                 }
@@ -264,6 +290,14 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
                 if (!rawFrameSampler.shouldAccept(capturedAt, frame.lumaSignature())) return@collect
                 val jpeg = frame.toJpeg(76) ?: return@collect
                 onFrame?.invoke(jpeg, capturedAt)
+            }
+        }
+        audioJob?.cancel()
+        audioJob = workerScope.launch {
+            createdStream.audioStream.collect { frame ->
+                val bytes = ByteArray(frame.buffer.remaining())
+                frame.buffer.get(bytes)
+                if (bytes.isNotEmpty()) _audioFrames.tryEmit(bytes)
             }
         }
         streamErrorJob?.cancel()
@@ -306,13 +340,18 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
             streamStateJob = null
             streamErrorJob?.cancel()
             streamErrorJob = null
+            audioJob?.cancel()
+            audioJob = null
+            val oldCamera = camera
             val oldStream = stream
             val oldSession = session
+            camera = null
             stream = null
             withContext(Dispatchers.Main.immediate) {
                 runCatching { oldStream?.stop() }
-                if (oldStream != null && oldSession != null) {
-                    runCatching { oldSession.removeStream() }
+                runCatching { oldCamera?.stop() }
+                if (oldCamera != null && oldSession != null) {
+                    runCatching { oldSession.removeCamera() }
                 }
             }
             streamStarting.set(false)
@@ -375,6 +414,8 @@ internal class MetaWearablesFrameSource(context: Context) : JarvisFrameSource {
         generation.incrementAndGet()
         onFrame = null
         onError = null
+        audioJob?.cancel()
+        audioJob = null
         cleanupSession()
         sdkScope.cancel()
         workerScope.cancel()

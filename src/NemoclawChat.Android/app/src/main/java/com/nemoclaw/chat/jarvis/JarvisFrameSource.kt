@@ -1,9 +1,12 @@
 package com.nemoclaw.chat.jarvis
 
 import android.content.Context
+import kotlinx.coroutines.flow.Flow
 
 internal interface JarvisFrameSource {
     val label: String
+    val providesAudio: Boolean get() = false
+    val audioFrames: Flow<ByteArray>? get() = null
     suspend fun start(
         onFrame: suspend (ByteArray, Long) -> Unit,
         onError: (Throwable) -> Unit

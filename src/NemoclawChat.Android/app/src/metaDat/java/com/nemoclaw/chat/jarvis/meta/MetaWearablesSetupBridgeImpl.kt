@@ -94,13 +94,21 @@ internal class MetaWearablesSetupBridgeImpl : MetaWearablesSetupBridge {
     }
 
     override fun requestCameraPermission() {
+        requestPermission(Permission.CAMERA, "fotocamera")
+    }
+
+    override fun requestMicrophonePermission() {
+        requestPermission(Permission.MICROPHONE, "microfono")
+    }
+
+    private fun requestPermission(permission: Permission, label: String) {
         val launcher = permissionLauncher ?: error("Bridge Meta non inizializzato.")
         scope.launch {
-            val current = Wearables.checkPermissionStatus(Permission.CAMERA)
+            val current = Wearables.checkPermissionStatus(permission)
             if (current.getOrNull() == PermissionStatus.Granted) {
-                statusCallback?.invoke("Permesso fotocamera occhiali gia concesso.")
+                statusCallback?.invoke("Permesso $label occhiali gia concesso.")
             } else {
-                launcher.launch(Permission.CAMERA)
+                launcher.launch(permission)
             }
         }
     }
