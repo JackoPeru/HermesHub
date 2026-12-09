@@ -29,7 +29,7 @@ Non esiste timer che forza interventi. Sistema valuta domande o nuove percezioni
 | Voce | Jarvis Mode |
 |---|---|
 | Conversazione audio continua | Conversazione audio con contesto visivo |
-| Salva la chiamata nell'archivio quando termina | Sessione, trascrizione e frame non vengono archiviati |
+| Salva la chiamata nell'archivio quando termina | Sessione e frame non vengono archiviati; la trascrizione testuale viene salvata come chat nel profilo jarvis (default) |
 | Nessuna iniziativa visiva | `questions_only`, `assistive`, `proactive` |
 | Schermata immersiva | Servizio foreground, notifica e azioni pausa/riprendi/termina |
 
@@ -166,7 +166,7 @@ Soglie restano conservative e vanno ricalibrate con benchmark reale dopo nuova b
 
 - frame solo in RAM, massimo tre per sessione, TTL predefinito 20 secondi;
 - nessun frame nello store upload, archivio conversazioni, backup Android o cache permanente;
-- trascrizione, perception bus, sintesi e feedback limitati alla sessione e mai salvati come chat;
+- trascrizione testuale salvata come chat nel profilo jarvis (disattivabile con `HERMES_JARVIS_PERSIST_TRANSCRIPT=false`); perception bus, sintesi, frame e feedback restano limitati alla sessione;
 - payload, prompt, immagini, trascrizioni e token esclusi dalle metriche;
 - delete, TTL, arresto gateway e stop Android cancellano task, stream, sessione DAT, recorder, player, SSE e buffer;
 - token Hermes inviato solo all'host gateway configurato; chiavi modello restano sul server.

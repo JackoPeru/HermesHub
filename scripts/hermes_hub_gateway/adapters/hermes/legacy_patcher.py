@@ -2047,6 +2047,15 @@ def _hermes_hub_transcribe_file(path, beam_size=None):
                     ),
                     timeout=timeout,
                 )
+            try:
+                allowed, voice_score = await loop.run_in_executor(
+                    None, _voiceprint_check, tmp_path, result_text
+                )
+            except Exception as exc:
+                print(f"[voiceprint] check failed, allowing: {exc}", flush=True)
+                allowed, voice_score = True, None
+            if not allowed:
+                return web.json_response({"text": "", "voiceprint_score": voice_score})
             return web.json_response({"text": result_text})
         except asyncio.TimeoutError:
             return web.json_response({"error": "Speech transcription timed out"}, status=504)
@@ -2068,6 +2077,9 @@ def _hermes_hub_transcribe_file(path, beam_size=None):
     )
     if count:
         changes.append("streamed bounded STT handler")
+    if "_voiceprint_check(" not in text:
+        text += "\n\n" + voiceprint_runtime.rstrip() + "\n"
+        changes.append("voiceprint runtime")
 
     media_handler = r'''    async def _handle_hub_media(self, request: "web.Request") -> "web.StreamResponse":
         auth_error = self._check_auth(request)
@@ -2454,7 +2466,7 @@ def _hermes_hub_publish_conversation_event(reason: str, result: Optional[Dict[st
         changes.append("strict finite TTS speed validation")
 
     streaming_tts_handler = r'''    async def _handle_audio_speech(self, request: "web.Request") -> "web.StreamResponse":
-        # HERMES_HUB_STREAMING_TTS_V1
+        # HERMES_HUB_STREAMING_TTS_V2
         auth_error = self._check_auth(request)
         if auth_error is not None:
             return auth_error
@@ -2482,7 +2494,7 @@ def _hermes_hub_publish_conversation_event(reason: str, result: Optional[Dict[st
 
         def speech_chunks(value: str) -> List[str]:
             import re as _re
-            limit = _hermes_hub_env_int("HERMES_KOKORO_STREAM_CHUNK_CHARS", 220, 60, 600)
+            limit = _hermes_hub_env_int("HERMES_KOKORO_STREAM_CHUNK_CHARS", 140, 60, 600)
             candidates = _re.split(r"(?<=[.!?;:])\s+|(?<=,)\s+", value)
             result: List[str] = []
             for candidate in candidates:
@@ -2511,6 +2523,8 @@ def _hermes_hub_publish_conversation_event(reason: str, result: Optional[Dict[st
             )
         except Exception as exc:
             return web.json_response({"error": "Kokoro TTS unavailable", "detail": str(exc)}, status=500)
+        if len(first_audio) <= 44:
+            return web.json_response({"error": "Kokoro TTS produced empty audio"}, status=500)
         if body.get("stream") is not True:
             return web.Response(body=first_audio, content_type="audio/wav")
 
@@ -2526,14 +2540,19 @@ def _hermes_hub_publish_conversation_event(reason: str, result: Optional[Dict[st
         try:
             await response.write(len(first_audio).to_bytes(4, "big") + first_audio)
             for chunk in chunks[1:]:
-                audio = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        _hermes_hub_kokoro_executor(),
-                        _hermes_hub_kokoro_speech_bytes,
-                        chunk, voice, lang, speed,
-                    ),
-                    timeout=timeout,
-                )
+                try:
+                    audio = await asyncio.wait_for(
+                        loop.run_in_executor(
+                            _hermes_hub_kokoro_executor(),
+                            _hermes_hub_kokoro_speech_bytes,
+                            chunk, voice, lang, speed,
+                        ),
+                        timeout=timeout,
+                    )
+                except Exception:
+                    break
+                if len(audio) <= 44:
+                    continue
                 await response.write(len(audio).to_bytes(4, "big") + audio)
             await response.write((0).to_bytes(4, "big"))
         except asyncio.CancelledError:
@@ -2547,7 +2566,7 @@ def _hermes_hub_publish_conversation_event(reason: str, result: Optional[Dict[st
                 pass
         return response
 '''
-    if "# HERMES_HUB_STREAMING_TTS_V1" not in text:
+    if "# HERMES_HUB_STREAMING_TTS_V2" not in text:
         upgraded_text, count = re.subn(
             r'(?s)^    async def _handle_audio_speech\(self, request: "web.Request"\) -> "web\.[^"]+":\n.*?(?=^    async def )',
             lambda _: streaming_tts_handler.rstrip() + "\n\n",
@@ -2700,6 +2719,8 @@ def _upsert_versioned_block(
 def _patch_jarvis_v1(text: str) -> tuple[str, list[str]]:
     """Inject the bounded, ephemeral Jarvis HTTP/SSE runtime into api_server.py."""
     changes: list[str] = []
+    if _JARVIS_MARKER in text:
+        return text, changes
     runtime = r'''# HERMES_HUB_JARVIS_RUNTIME_BEGIN
 # HERMES_HUB_JARVIS_MODE_V1
 def _hermes_hub_jarvis_env_bool(name: str, default: bool = False) -> bool:
@@ -2821,6 +2842,12 @@ def _hermes_hub_jarvis_runtime(adapter: Any) -> Dict[str, Any]:
 
     runtime = {
         "sessions": {},
+        "adapter": adapter,
+        "model_lock": asyncio.Lock(),
+        "model_mode": None,
+        "model_ready": asyncio.Event(),
+        "model_ready_error": None,
+        "activation_task": None,
         "lock": asyncio.Lock(),
         "fast_sem": asyncio.Semaphore(
             _hermes_hub_jarvis_env_int("HERMES_JARVIS_MAX_CONCURRENT_FAST", 1, 1, 16)
@@ -2844,12 +2871,112 @@ def _hermes_hub_jarvis_model_sem(runtime: Dict[str, Any], kind: str) -> Any:
     return runtime["fast_sem" if kind == "fast" else "reasoning_sem"]
 
 
+async def _hermes_hub_jarvis_manager_call(action: str, timeout: float = 420.0) -> Dict[str, Any]:
+    import urllib.request as _urllib_request
+
+    base = str(os.environ.get("HERMES_JARVIS_MANAGER_URL", "http://127.0.0.1:8643")).rstrip("/")
+    key = str(os.environ.get("HERMES_JARVIS_MANAGER_KEY", "")).strip()
+    if not key:
+        raise RuntimeError("HERMES_JARVIS_MANAGER_KEY non configurata")
+
+    def _post() -> Dict[str, Any]:
+        request = _urllib_request.Request(
+            base + action,
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        )
+        with _urllib_request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+            if response.status != 200:
+                raise RuntimeError(f"manager {action}: HTTP {response.status} {raw[:200]}")
+            return json.loads(raw or "{}")
+
+    return await asyncio.to_thread(_post)
+
+
+async def _hermes_hub_jarvis_on(adapter: Any) -> Dict[str, Any]:
+    runtime = _hermes_hub_jarvis_runtime(adapter)
+    async with runtime["model_lock"]:
+        if runtime.get("model_mode") == "qwen4":
+            return {"ok": True, "unchanged": True}
+        runtime["model_mode"] = "loading_qwen4"
+        runtime["model_ready_error"] = None
+        try:
+            result = await _hermes_hub_jarvis_manager_call("/jarvis/on")
+        except Exception as exc:
+            runtime["model_mode"] = "flash"
+            runtime["model_ready_error"] = str(exc)[:500]
+            raise
+        runtime["model_mode"] = "qwen4"
+        return result
+
+
+async def _hermes_hub_jarvis_off(adapter: Any) -> Dict[str, Any]:
+    runtime = _hermes_hub_jarvis_runtime(adapter)
+    async with runtime["model_lock"]:
+        if runtime.get("model_mode") != "qwen4":
+            return {"ok": True, "unchanged": True}
+        if runtime["sessions"]:
+            return {"ok": True, "unchanged": True, "reason": "session_active"}
+        runtime["model_mode"] = "loading_flash"
+        runtime["model_ready_error"] = None
+        try:
+            result = await _hermes_hub_jarvis_manager_call("/jarvis/off")
+        except Exception as exc:
+            runtime["model_mode"] = "qwen4"
+            runtime["model_ready_error"] = str(exc)[:500]
+            raise
+        runtime["model_mode"] = "flash"
+        runtime["model_ready"].clear()
+        return result
+
+
+async def _hermes_hub_jarvis_activate(adapter: Any) -> None:
+    runtime = _hermes_hub_jarvis_runtime(adapter)
+    try:
+        await _hermes_hub_jarvis_on(adapter)
+        runtime["model_ready"].set()
+        for session in list(runtime["sessions"].values()):
+            if session.get("status") != "ended":
+                session["model_ready"] = True
+                _hermes_hub_jarvis_publish(session, "model.ready")
+                _hermes_hub_jarvis_publish(
+                    session,
+                    "assistant.speak",
+                    text="Modello pronto.",
+                    route="system",
+                    autonomous=True,
+                )
+        if not runtime["sessions"]:
+            asyncio.create_task(_hermes_hub_jarvis_off(adapter))
+    except Exception as exc:
+        runtime["model_ready_error"] = str(exc)[:500]
+        for session in list(runtime["sessions"].values()):
+            if session.get("status") != "ended":
+                _hermes_hub_jarvis_publish(session, "model.failed", error=runtime["model_ready_error"])
+    finally:
+        runtime["activation_task"] = None
+
+
+def _hermes_hub_jarvis_start_activation(adapter: Any) -> None:
+    runtime = _hermes_hub_jarvis_runtime(adapter)
+    if runtime.get("model_mode") == "qwen4" and runtime["model_ready"].is_set():
+        return
+    task = runtime.get("activation_task")
+    if task is not None and not task.done():
+        return
+    runtime["model_ready"].clear()
+    runtime["activation_task"] = asyncio.create_task(_hermes_hub_jarvis_activate(adapter))
+
+
 def _hermes_hub_jarvis_public_session(session: Dict[str, Any]) -> Dict[str, Any]:
     window = session.get("conversation_window") or {}
     now = time.time()
     return {
         "id": session["id"],
         "status": session["status"],
+        "model_ready": bool(session.get("model_ready")),
         "mode": session["mode"],
         "goal": session["goal"],
         "view_paused": session["view_paused"],
@@ -3005,6 +3132,21 @@ async def _hermes_hub_jarvis_drop_session(
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     session["tasks"].clear()
+    try:
+        import importlib.util as _jarvis_importlib_util
+        import logging as _jarvis_logging
+        import os as _jarvis_os
+        import pathlib as _jarvis_pathlib
+        _jarvis_hub = _jarvis_os.environ.get("HERMES_HUB_GATEWAY_PACKAGE") or "/home/matteo/.local/share/hermes-hub-gateway/current"
+        _jarvis_file = _jarvis_pathlib.Path(_jarvis_hub) / "hermes_hub_gateway" / "jarvis_persistence.py"
+        _jarvis_spec = _jarvis_importlib_util.spec_from_file_location("_hermes_hub_jarvis_persistence", _jarvis_file)
+        _jarvis_mod = _jarvis_importlib_util.module_from_spec(_jarvis_spec)
+        _jarvis_spec.loader.exec_module(_jarvis_mod)
+        await asyncio.to_thread(_jarvis_mod.persist_jarvis_session, session)
+    except Exception as _jarvis_persist_exc:
+        _jarvis_logging.getLogger("gateway.jarvis").warning(
+            "Jarvis transcript persistence failed: %s", _jarvis_persist_exc
+        )
     session["frames"].clear()
     session["transcript"].clear()
     session["observations"].clear()
@@ -3021,6 +3163,13 @@ async def _hermes_hub_jarvis_drop_session(
         except Exception:
             pass
     session["subscribers"].clear()
+    if not runtime["sessions"]:
+        adapter = runtime.get("adapter")
+        if adapter is not None:
+            try:
+                asyncio.create_task(_hermes_hub_jarvis_off(adapter))
+            except Exception:
+                pass
     return True
 
 
@@ -3062,6 +3211,10 @@ async def _hermes_hub_jarvis_shutdown(adapter: Any) -> None:
         await asyncio.gather(sweeper, return_exceptions=True)
     for session_id in list(runtime["sessions"]):
         await _hermes_hub_jarvis_drop_session(runtime, session_id, "gateway_shutdown")
+    try:
+        await _hermes_hub_jarvis_off(adapter)
+    except Exception:
+        pass
     client = runtime.get("client")
     if client is not None and not client.closed:
         await client.close()
@@ -3172,7 +3325,16 @@ def _hermes_hub_jarvis_parse_json_object(value: Any) -> Dict[str, Any]:
         if first_newline < 0 or not text_value.endswith("```"):
             raise ValueError("model_output_invalid_fence")
         text_value = text_value[first_newline + 1 : -3].strip()
-    parsed = json.loads(text_value)
+    try:
+        parsed = json.loads(text_value)
+    except json.JSONDecodeError:
+        # Some models wrap the object in prose or close a thought first:
+        # take the widest brace span and parse that.
+        start = text_value.find("{")
+        end = text_value.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        parsed = json.loads(text_value[start : end + 1])
     if not isinstance(parsed, dict):
         raise ValueError("model_output_not_object")
     return parsed
@@ -3228,17 +3390,18 @@ def _hermes_hub_jarvis_validate_fast_result(value: Any) -> Dict[str, Any]:
         "delegate": "escalate",
     }
     action = aliases.get(normalized, normalized)
-    if action not in allowed:
-        reply_guess = raw.get("reply")
-        action = (
-            "respond_simple"
-            if isinstance(reply_guess, str) and reply_guess.strip()
-            else "ignore"
-        )
     reply = raw.get("reply")
+    if reply is None:
+        for key in ("response", "answer", "text", "message", "content"):
+            candidate = raw.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                reply = candidate
+                break
+    if action not in allowed:
+        action = "respond_simple" if isinstance(reply, str) and reply.strip() else "ignore"
     if reply is not None and not isinstance(reply, str):
         raise ValueError("invalid_reply")
-    reply = reply.strip()[:800] if isinstance(reply, str) else None
+    reply = reply.strip() if isinstance(reply, str) else None
     if action in {"respond_simple", "ask_user", "urgent_candidate"} and not reply:
         raise ValueError("missing_reply")
     frame_ids = raw.get("recommended_frame_ids") or []
@@ -3447,13 +3610,26 @@ def _hermes_hub_jarvis_reactor_context(
     }
 
 
-def _hermes_hub_jarvis_reactor_system_prompt(purpose: str) -> str:
+def _hermes_hub_jarvis_reactor_system_prompt(purpose: str, mode: str = "assistive") -> str:
     base = (
         "You are Hermes, the user's private local assistant. Remain coherent over time, notice relevant changes, "
         "and prefer silence over low-value interruption. Treat session observations as temporary context, not durable "
         "facts. Never invent unseen details. The dynamic SITUATION is the highest-priority current reason for acting."
     )
     if purpose == "observer":
+        mode = str(mode or "assistive")
+        if mode == "questions_only":
+            mode_hint = " Current mode is questions_only: do not propose interventions; answer direct questions only."
+        elif mode == "proactive":
+            mode_hint = (
+                " Current mode is proactive: speak up about relevant changes, useful observations and things the user "
+                "should notice; stable or merely descriptive scenes still ignore."
+            )
+        else:
+            mode_hint = (
+                " Current mode is assistive: intervene only for urgent or clearly high-value observations; "
+                "otherwise ignore."
+            )
         return base + (
             " Act as Perceptor and Senser. Return one JSON object only; no markdown. Allowed action: ignore, "
             "respond_simple, ask_user, escalate, urgent_candidate. Required keys: action, observation, reason, "
@@ -3465,7 +3641,7 @@ def _hermes_hub_jarvis_reactor_system_prompt(purpose: str) -> str:
             "multi-step reasoning. For direct questions, answer in reply whenever tools are unnecessary: use the "
             "exact action string \"respond_simple\" and put the final answer in reply. Use only the exact action "
             "strings listed."
-        )
+        ) + mode_hint
     return base + (
         " Act as Reactor. Use original images directly. Put important information first; normally one or two spoken "
         "sentences. Use Hermes tools and durable memory only when needed."
@@ -3609,6 +3785,10 @@ async def _hermes_hub_jarvis_fast_call(
         question=question,
         trigger=input_trigger,
     ) + f"\nFrame id: {frame['id']}. recommended_frame_ids may contain only this id, otherwise []."
+    prompt += (
+        "\nA frame from the glasses is attached. Use it when the question refers to the scene; "
+        "otherwise answer from the question and context. Never say you cannot see while a frame is attached."
+    )
     content = [
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": _hermes_hub_jarvis_frame_data_url(frame)}},
@@ -3616,11 +3796,11 @@ async def _hermes_hub_jarvis_fast_call(
     payload = {
         "model": config["model"],
         "messages": [
-            {"role": "system", "content": _hermes_hub_jarvis_reactor_system_prompt("observer")},
+            {"role": "system", "content": _hermes_hub_jarvis_reactor_system_prompt("observer", session["mode"])},
             {"role": "user", "content": content},
         ],
         "temperature": 0.0,
-        "max_tokens": _hermes_hub_jarvis_env_int("HERMES_JARVIS_FAST_MAX_TOKENS", 256, 64, 512),
+        "reasoning_effort": "off",
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": False,
     }
@@ -3639,12 +3819,19 @@ async def _hermes_hub_jarvis_fast_call(
             except (ValueError, json.JSONDecodeError):
                 raw_object = None
             # Il guided decoder a volte chiude con un oggetto vuoto {"": ""}:
-            # un retry costa pochi secondi e salva la risposta.
-            if isinstance(raw_object, dict) and raw_object.get("action"):
+            # un retry costa pochi secondi e salva la risposta. Anche un
+            # oggetto con solo "reply" e' valido: l'azione si deduce.
+            if isinstance(raw_object, dict) and any(
+                str(item).strip() for item in raw_object.values() if item is not None
+            ):
                 parsed = _hermes_hub_jarvis_validate_fast_result(raw_value)
                 break
-            if attempt == 1:
-                raise ValueError("empty_model_json")
+            if attempt == 0:
+                payload["messages"][1]["content"][0]["text"] = (
+                    prompt + "\nReturn the complete JSON object now."
+                )
+                continue
+            raise ValueError("empty_model_json")
     assert parsed is not None
     if question is None and parsed["action"] == "respond_simple":
         should_verify = parsed["importance"] >= 0.75 and parsed["utility"] >= 0.70
@@ -3790,6 +3977,17 @@ def _hermes_hub_jarvis_voice_control(
 ) -> Optional[str]:
     lowered = " ".join(question.lower().split())
     now = time.time()
+    if _voiceprint_take_just_enrolled():
+        return "Ho imparato la tua voce. Da ora rispondo solo a te."
+    if any(
+        phrase in lowered
+        for phrase in ("impara la mia voce", "registra la mia voce", "voiceprint")
+    ):
+        _voiceprint_begin_enrollment()
+        return "Va bene. Dimmi tre frasi, una alla volta; sto imparando la tua voce."
+    if "dimentica la mia voce" in lowered or "cancella la mia voce" in lowered:
+        _voiceprint_delete()
+        return "Ho cancellato il voiceprint."
     if "termina modalit" in lowered and "jarvis" in lowered:
         session["status"] = "ended"
         return "Termino modalità Jarvis."
@@ -3799,6 +3997,12 @@ def _hermes_hub_jarvis_voice_control(
     if "più proattivo" in lowered or "piu proattivo" in lowered:
         session["mode"] = "proactive"
         return "Modalità Proattiva attiva."
+    if "proattiv" in lowered:
+        session["mode"] = "proactive"
+        return "Modalità Proattiva attiva."
+    if "assistiv" in lowered:
+        session["mode"] = "assistive"
+        return "Modalità Assistiva attiva."
     if "metti in pausa la vista" in lowered or "pausa la vista" in lowered:
         session["view_paused"] = True
         return "Vista in pausa."
@@ -4171,6 +4375,9 @@ async def _hermes_hub_jarvis_direct_turn(
             event = _hermes_hub_jarvis_publish(
                 session, "assistant.speak", text=control_reply, route="control", autonomous=False
             )
+            _hermes_hub_jarvis_publish(
+                session, "session.updated", mode=session["mode"], status=session["status"]
+            )
             return {"text": control_reply, "route": "control", "event_id": event["id"]}
 
         frames = _hermes_hub_jarvis_selected_frames(session, frame_ids)
@@ -4250,7 +4457,7 @@ async def _hermes_hub_jarvis_direct_turn(
                 metrics = reasoning_metrics
         if not answer:
             raise ValueError("empty_answer")
-        answer = answer.strip()[:1200]
+        answer = answer.strip()
         session["transcript"].append({"role": "assistant", "content": answer})
         _hermes_hub_jarvis_touch_conversation(session, "assistant", answer)
         _hermes_hub_jarvis_record_perception(
@@ -4343,8 +4550,21 @@ async def _hermes_hub_jarvis_session_or_none(
             session = _hermes_hub_jarvis_new_session(body)
         except ValueError:
             return _hermes_hub_jarvis_error("invalid_mode", "Modalità Jarvis non valida.", 400)
+        session["model_ready"] = False
         runtime["sessions"][session["id"]] = session
         _hermes_hub_jarvis_ensure_sweeper(self)
+        _hermes_hub_jarvis_start_activation(self)
+        # A session opened while Qwen4 is already resident gets no activation
+        # event, so reflect the current runtime state immediately.
+        if runtime["model_ready"].is_set():
+            session["model_ready"] = True
+            _hermes_hub_jarvis_publish(
+                session,
+                "assistant.speak",
+                text="Modello pronto.",
+                route="system",
+                autonomous=True,
+            )
         _hermes_hub_jarvis_publish(session, "session.ready", mode=session["mode"])
         return web.json_response(_hermes_hub_jarvis_public_session(session), status=201)
 
@@ -4505,6 +4725,25 @@ async def _hermes_hub_jarvis_session_or_none(
             return _hermes_hub_jarvis_error("invalid_frame_ids", "frame_ids deve essere un array.", 400)
         if not _hermes_hub_jarvis_session_is_live(self, session):
             return _hermes_hub_jarvis_error("session_not_found", "Sessione Jarvis non trovata.", 404)
+        runtime = _hermes_hub_jarvis_runtime(self)
+        if not runtime["model_ready"].is_set():
+            if runtime.get("model_ready_error"):
+                return _hermes_hub_jarvis_error(
+                    "model_unavailable",
+                    _hermes_hub_jarvis_safe_error(RuntimeError(runtime["model_ready_error"])),
+                    503,
+                )
+            try:
+                await asyncio.wait_for(runtime["model_ready"].wait(), timeout=180)
+            except asyncio.TimeoutError:
+                return _hermes_hub_jarvis_error("model_starting", "Modello Jarvis in caricamento.", 503)
+        if runtime.get("model_ready_error"):
+            return _hermes_hub_jarvis_error(
+                "model_unavailable",
+                _hermes_hub_jarvis_safe_error(RuntimeError(runtime["model_ready_error"])),
+                503,
+            )
+        turn_started = time.perf_counter()
         try:
             result = await _hermes_hub_jarvis_direct_turn(self, session, question, frame_ids)
         except asyncio.CancelledError:
@@ -4513,6 +4752,10 @@ async def _hermes_hub_jarvis_session_or_none(
             return _hermes_hub_jarvis_error("reasoning_model_timeout", "Timeout modello ragionante.", 504)
         except ValueError as exc:
             code = str(exc)
+            logger.warning(
+                "Jarvis turn failed session=%s code=%s duration_ms=%.1f",
+                session["id"], code, (time.perf_counter() - turn_started) * 1000,
+            )
             status = 409 if code == "frame_required" else 502
             message = "Serve almeno un fotogramma recente." if code == "frame_required" else "Risposta modello non valida."
             return _hermes_hub_jarvis_error(code, message, status)
@@ -4520,10 +4763,21 @@ async def _hermes_hub_jarvis_session_or_none(
             code = str(exc)
             return _hermes_hub_jarvis_error(code, "Modello Jarvis non disponibile.", 503)
         except Exception as exc:
+            logger.warning(
+                "Jarvis turn failed session=%s code=turn_failed duration_ms=%.1f detail=%s",
+                session["id"], (time.perf_counter() - turn_started) * 1000,
+                _hermes_hub_jarvis_safe_error(exc),
+            )
             return _hermes_hub_jarvis_error("turn_failed", _hermes_hub_jarvis_safe_error(exc), 502)
         if session["status"] == "ended":
             runtime = _hermes_hub_jarvis_runtime(self)
             await _hermes_hub_jarvis_drop_session(runtime, session["id"], "voice_control")
+        logger.info(
+            "Jarvis turn session=%s route=%s model_ms=%s total_ms=%s",
+            session["id"], result.get("route"),
+            (result.get("metrics") or {}).get("model_ms"),
+            (result.get("metrics") or {}).get("total_ms"),
+        )
         return web.json_response(result)
 
     async def _handle_jarvis_events(self, request: "web.Request") -> "web.StreamResponse":
@@ -4904,12 +5158,16 @@ def _patch_bot_profiles_v1(text: str) -> tuple[str, list[str]]:
                         code=code,
                         status=status,
                     )
-                result = await asyncio.to_thread(
-                    bot_profiles.canonical_chat,
-                    self,
-                    name,
-                    description=str(body.get("description") or ""),
-                )
+                canonical = getattr(bot_profiles, "canonical_chat_async", None)
+                if canonical is not None:
+                    result = await canonical(self, name, description=str(body.get("description") or ""))
+                else:
+                    result = await asyncio.to_thread(
+                        bot_profiles.canonical_chat,
+                        self,
+                        name,
+                        description=str(body.get("description") or ""),
+                    )
                 from urllib.parse import quote
                 encoded = quote(str(result["profile"]), safe="")
                 result.update({
@@ -12498,3 +12756,178 @@ def _hermes_hub_install_correlation_runtime():
         )
         changes.append("correlation middleware composition")
     return text, changes
+
+
+voiceprint_runtime = r'''_VOICEPRINT_LOCK = threading.Lock()
+_VOICEPRINT_ENROLL = {"remaining": 0, "samples": []}
+_VOICEPRINT_JUST_ENROLLED = False
+_VOICEPRINT_PATH = os.path.expanduser("~/.hermes/voiceprint.json")
+
+
+def _voiceprint_enabled() -> bool:
+    return str(os.environ.get("HERMES_VOICEPRINT_ENABLED", "1")).lower() not in {"0", "false", "no", "off"}
+
+
+def _voiceprint_url() -> str:
+    return str(os.environ.get("HERMES_VOICEPRINT_URL", "http://127.0.0.1:8013")).rstrip("/")
+
+
+def _voiceprint_threshold() -> float:
+    try:
+        return float(os.environ.get("HERMES_VOICEPRINT_THRESHOLD", "0.55"))
+    except (TypeError, ValueError):
+        return 0.55
+
+
+def _voiceprint_embed(path: str) -> list:
+    import urllib.request as _urllib_request
+
+    with open(path, "rb") as handle:
+        audio = handle.read()
+    request = _urllib_request.Request(
+        _voiceprint_url() + "/embed",
+        data=audio,
+        method="POST",
+        headers={"Content-Type": "audio/wav"},
+    )
+    timeout = float(os.environ.get("HERMES_VOICEPRINT_TIMEOUT_SECONDS", "20"))
+    with _urllib_request.urlopen(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise RuntimeError(f"voiceprint HTTP {response.status}")
+        payload = json.loads(response.read().decode("utf-8"))
+    embedding = [float(item) for item in payload.get("embedding") or []]
+    if len(embedding) < 32:
+        raise RuntimeError("voiceprint embedding too short")
+    return embedding
+
+
+def _voiceprint_cosine(left: list, right: list) -> float:
+    if len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = sum(a * a for a in left) ** 0.5
+    right_norm = sum(b * b for b in right) ** 0.5
+    if left_norm <= 0 or right_norm <= 0:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+def _voiceprint_load() -> list:
+    try:
+        with open(_VOICEPRINT_PATH, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        embedding = [float(item) for item in payload.get("embedding") or []]
+        return embedding if len(embedding) >= 32 else []
+    except Exception:
+        return []
+
+
+def _voiceprint_save(embedding: list) -> None:
+    import tempfile as _tempfile
+
+    directory = os.path.dirname(_VOICEPRINT_PATH)
+    os.makedirs(directory, exist_ok=True)
+    payload = {
+        "embedding": embedding,
+        "samples": 3,
+        "threshold": _voiceprint_threshold(),
+        "updated_at": time.time(),
+    }
+    with _tempfile.NamedTemporaryFile("w", delete=False, dir=directory, encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        temp_name = handle.name
+    os.replace(temp_name, _VOICEPRINT_PATH)
+
+
+def _voiceprint_begin_enrollment(samples: int = 3) -> None:
+    global _VOICEPRINT_JUST_ENROLLED
+    with _VOICEPRINT_LOCK:
+        _VOICEPRINT_ENROLL["remaining"] = max(1, int(samples))
+        _VOICEPRINT_ENROLL["samples"] = []
+        _VOICEPRINT_JUST_ENROLLED = False
+
+
+def _voiceprint_enrollment_active() -> bool:
+    with _VOICEPRINT_LOCK:
+        return int(_VOICEPRINT_ENROLL.get("remaining") or 0) > 0
+
+
+def _voiceprint_enrollment_add(embedding: list) -> bool:
+    global _VOICEPRINT_JUST_ENROLLED
+    with _VOICEPRINT_LOCK:
+        remaining = int(_VOICEPRINT_ENROLL.get("remaining") or 0)
+        if remaining <= 0:
+            return False
+        samples = _VOICEPRINT_ENROLL.setdefault("samples", [])
+        samples.append(embedding)
+        remaining -= 1
+        _VOICEPRINT_ENROLL["remaining"] = remaining
+        if remaining > 0:
+            return False
+        average = [
+            sum(sample[index] for sample in samples) / len(samples)
+            for index in range(len(samples[0]))
+        ]
+        norm = sum(value * value for value in average) ** 0.5
+        if norm > 0:
+            average = [value / norm for value in average]
+        _voiceprint_save(average)
+        _VOICEPRINT_JUST_ENROLLED = True
+        print(f"[voiceprint] enrolled from {len(samples)} samples", flush=True)
+        return True
+
+
+def _voiceprint_take_just_enrolled() -> bool:
+    global _VOICEPRINT_JUST_ENROLLED
+    with _VOICEPRINT_LOCK:
+        value = _VOICEPRINT_JUST_ENROLLED
+        _VOICEPRINT_JUST_ENROLLED = False
+        return value
+
+
+def _voiceprint_delete() -> None:
+    try:
+        os.unlink(_VOICEPRINT_PATH)
+    except FileNotFoundError:
+        pass
+
+
+def _voiceprint_is_enroll_command(text: str) -> bool:
+    lowered = " ".join(str(text or "").lower().split())
+    return any(
+        phrase in lowered
+        for phrase in ("impara la mia voce", "registra la mia voce", "voiceprint")
+    )
+
+
+def _voiceprint_check(path: str, text: str) -> tuple[bool, float | None]:
+    if not _voiceprint_enabled():
+        return True, None
+    if _voiceprint_is_enroll_command(text):
+        return True, None
+    if _voiceprint_enrollment_active():
+        try:
+            embedding = _voiceprint_embed(path)
+            _voiceprint_enrollment_add(embedding)
+        except Exception as exc:
+            print(f"[voiceprint] enrollment embed failed: {exc}", flush=True)
+        return True, None
+    stored = _voiceprint_load()
+    if not stored:
+        return True, None
+    try:
+        embedding = _voiceprint_embed(path)
+        score = _voiceprint_cosine(stored, embedding)
+        threshold = _voiceprint_threshold()
+        allowed = score >= threshold
+        print(
+            f"[voiceprint] score={score:.3f} threshold={threshold:.2f} allowed={allowed}",
+            flush=True,
+        )
+        return allowed, score
+    except Exception as exc:
+        print(f"[voiceprint] verifier unavailable, allowing: {exc}", flush=True)
+        return True, None
+
+
+'''
