@@ -318,6 +318,20 @@ _RUN_RESUME_FINISH_HOOK = (
     "        except Exception:\n"
     "            logger.debug(\"[run-resume] finish hook failed\", exc_info=True)\n"
 )
+# Web sources ride the terminal run event so clients can render citable sources
+# under the answer (the tool results themselves never reach the wire in full).
+_RUN_RESUME_SOURCES_NOTE_HOOK = (
+    "        try:\n"
+    "            _hermes_hub_note_web_sources(run_id, tool_name, (kwargs or {}).get(\"result\"))\n"
+    "        except Exception:\n"
+    "            logger.debug(\"[run-resume] sources-note hook failed\", exc_info=True)\n"
+)
+_RUN_RESUME_SOURCES_ATTACH_HOOK = (
+    "        try:\n"
+    "            _hermes_hub_attach_run_sources(run_id, extra)\n"
+    "        except Exception:\n"
+    "            logger.debug(\"[run-resume] sources-attach hook failed\", exc_info=True)\n"
+)
 _RUN_RESUME_STOP_HOOK = (
     "    try:\n"
     "        _hermes_hub_rr_user_stop(run_id)\n"
@@ -333,8 +347,10 @@ _RUN_RESUME_SHUTDOWN_HOOK = (
 
 _RUN_RESUME_HOOKS = (
     (_RUN_RESUME_EVENT_ANCHOR, _RUN_RESUME_EVENT_HOOK, "runs resume event hook", False),
+    (_RUN_RESUME_EVENT_HOOK, _RUN_RESUME_SOURCES_NOTE_HOOK, "runs sources-note hook", False),
     (_RUN_RESUME_TRACK_ANCHOR, _RUN_RESUME_TRACK_HOOK, "runs resume track hook", False),
     (_RUN_RESUME_FINISH_ANCHOR, _RUN_RESUME_FINISH_HOOK, "runs resume finish hook", True),
+    (_RUN_RESUME_FINISH_ANCHOR, _RUN_RESUME_SOURCES_ATTACH_HOOK, "runs sources-attach hook", True),
     (_RUN_RESUME_STOP_ANCHOR, _RUN_RESUME_STOP_HOOK, "runs resume user-stop hook", False),
     (_RUN_RESUME_SHUTDOWN_ANCHOR, _RUN_RESUME_SHUTDOWN_HOOK, "runs resume shutdown-mark hook", False),
 )
@@ -389,6 +405,71 @@ def _run_resume_loader_block() -> str:
         "except Exception:",
         "    logger.warning(\"[run-resume] store unavailable\", exc_info=True)",
         "    _HERMES_RUN_RESUME_STORE = None",
+        "",
+        "",
+        "_HERMES_HUB_WEB_TOOLS = {\"web_search\", \"web_extract\", \"web_open\"}",
+        "_HERMES_HUB_RUN_SOURCES: dict = {}",
+        "_HERMES_HUB_RUN_SOURCES_MAX_RUNS = 64",
+        "_HERMES_HUB_RUN_SOURCES_MAX_ITEMS = 8",
+        "",
+        "",
+        "def _hermes_hub_extract_web_sources(result, _depth=0, _seen=None, _out=None):",
+        "    \"\"\"Collect bounded {url,title} entries from any web-tool result shape.\"\"\"",
+        "    if _seen is None:",
+        "        _seen = set()",
+        "    if _out is None:",
+        "        _out = []",
+        "    if _depth > 6 or len(_out) >= _HERMES_HUB_RUN_SOURCES_MAX_ITEMS:",
+        "        return _out",
+        "    if isinstance(result, str):",
+        "        text = result.strip()",
+        "        if text[:1] in \"{[\":",
+        "            try:",
+        "                _hermes_hub_extract_web_sources(json.loads(text), _depth + 1, _seen, _out)",
+        "            except Exception:",
+        "                pass",
+        "        return _out",
+        "    if isinstance(result, dict):",
+        "        url = result.get(\"url\")",
+        "        if isinstance(url, str) and url.startswith((\"http://\", \"https://\")) and url not in _seen:",
+        "            _seen.add(url)",
+        "            title = str(result.get(\"title\") or result.get(\"name\") or \"\").strip()[:120]",
+        "            if not title:",
+        "                with suppress(Exception):",
+        "                    title = url.split(\"/\")[2]",
+        "            _out.append({\"url\": url[:300], \"title\": title})",
+        "            return _out",
+        "        for value in result.values():",
+        "            _hermes_hub_extract_web_sources(value, _depth + 1, _seen, _out)",
+        "        return _out",
+        "    if isinstance(result, (list, tuple)):",
+        "        for value in result:",
+        "            _hermes_hub_extract_web_sources(value, _depth + 1, _seen, _out)",
+        "    return _out",
+        "",
+        "",
+        "def _hermes_hub_note_web_sources(run_id, tool_name, result):",
+        "    if tool_name not in _HERMES_HUB_WEB_TOOLS or result is None:",
+        "        return",
+        "    found = _hermes_hub_extract_web_sources(result)",
+        "    if not found:",
+        "        return",
+        "    existing = _HERMES_HUB_RUN_SOURCES.setdefault(str(run_id), [])",
+        "    have = {item[\"url\"] for item in existing}",
+        "    for item in found:",
+        "        if item[\"url\"] not in have and len(existing) < _HERMES_HUB_RUN_SOURCES_MAX_ITEMS:",
+        "            existing.append(item)",
+        "            have.add(item[\"url\"])",
+        "    while len(_HERMES_HUB_RUN_SOURCES) > _HERMES_HUB_RUN_SOURCES_MAX_RUNS:",
+        "        _HERMES_HUB_RUN_SOURCES.pop(next(iter(_HERMES_HUB_RUN_SOURCES)))",
+        "",
+        "",
+        "def _hermes_hub_attach_run_sources(run_id, extra):",
+        "    if not isinstance(extra, dict):",
+        "        return",
+        "    sources = _HERMES_HUB_RUN_SOURCES.pop(str(run_id), None)",
+        "    if sources:",
+        "        extra[\"sources\"] = sources",
         "",
         "",
         "def _hermes_hub_rr_track(run_id, session_id, user_message, conversation_history, launch):",
@@ -12156,6 +12237,94 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         result = await _hermes_hub_fanout_job_notify(job)
         return web.json_response(result)
 
+    async def _handle_run_followups(self, request: "web.Request") -> "web.Response":
+        """Best-effort next-turn suggestions for client follow-up chips.
+
+        Reads the finished run's goal (resume store) + output (run status), asks
+        the gateway's own chat route for up to 3 short follow-ups, caches per run.
+        Never errors at the client: an empty list is the honest failure mode.
+        """
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        run_id = str(request.match_info.get("run_id") or "")[:64]
+        if not run_id:
+            return web.json_response({"followups": []}, status=400)
+        cache = getattr(self, "_hermes_hub_followups_cache", None)
+        if cache is None:
+            cache = self._hermes_hub_followups_cache = {}
+        hit = cache.get(run_id)
+        if hit is not None:
+            return web.json_response({"followups": hit})
+        status_row = dict(getattr(self, "_run_statuses", {}).get(run_id) or {})
+        if status_row.get("status") != "completed":
+            return web.json_response({"followups": []})
+        output = str(status_row.get("output") or "")[:1500]
+        goal = ""
+        try:
+            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
+            if store is not None:
+                goal = str((store.get(run_id) or {}).get("user_goal") or "")[:800]
+        except Exception:
+            pass
+        if not output and not goal:
+            return web.json_response({"followups": []})
+        prompt = (
+            "You suggest follow-up messages. Given this exchange, write up to 3 short "
+            "prompts the user might plausibly send next. Same language as the user, "
+            "max 10 words each. Output ONLY a JSON array of strings, no prose.\n"
+            f"USER ASKED: {goal or '(unknown)'}\n"
+            f"ASSISTANT ANSWERED: {output}"
+        )
+        followups: list = []
+        try:
+            import aiohttp as _aio
+
+            path = request.path
+            cut = path.find("/v1/runs/")
+            prefix = path[:cut] if cut > 0 else ""
+            url = f"http://127.0.0.1:{request.url.port or 80}{prefix}/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            auth = request.headers.get("Authorization")
+            if auth:
+                headers["Authorization"] = auth
+            timeout = _aio.ClientTimeout(total=12)
+            async with _aio.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    url,
+                    json={
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 220,
+                        "temperature": 0.7,
+                        "stream": False,
+                    },
+                    headers=headers,
+                ) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        text = str(
+                            (((payload.get("choices") or [{}])[0].get("message") or {})
+                             .get("content") or ""))
+                        import json as _json
+                        import re as _re
+
+                        found = _re.search(r"\\[.*\\]", text, _re.S)
+                        if found:
+                            arr = _json.loads(found.group(0))
+                            if isinstance(arr, list):
+                                followups = [
+                                    str(item).strip()[:120]
+                                    for item in arr[:3]
+                                    if isinstance(item, (str, int, float)) and str(item).strip()
+                                ][:3]
+        except Exception:
+            logger.debug("[hub] followups generation failed", exc_info=True)
+            return web.json_response({"followups": []})
+        if len(cache) > 32:
+            cache.pop(next(iter(cache)))
+        cache[run_id] = followups
+        return web.json_response({"followups": followups})
+
     async def _handle_models(self, request: "web.Request") -> "web.Response":'''
         anchor = handlers_anchor
         text = text.replace(anchor, handlers, 1)
@@ -12172,6 +12341,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             ("DELETE", "/v1/hub/devices/{device_id}", self._handle_hub_device_revoke),
             ("GET", "/v1/hub/push-config", self._handle_hub_push_config),
             ("POST", "/v1/hub/jobs/notify", self._handle_hub_job_notify),
+            ("GET", "/v1/runs/{run_id}/followups", self._handle_run_followups),
         ])
         # HERMES_HUB_DEVICE_ROUTES_END'''
     routes_anchor = "        # HERMES_HUB_DYNAMIC_ROUTES_END"
@@ -12196,6 +12366,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             capabilities = cap_anchor + '''    ("device_keys", ("GET/POST/DELETE", "/v1/hub/devices")),
     ("push_config", ("GET", "/v1/hub/push-config")),
     ("job_notify", ("POST", "/v1/hub/jobs/notify")),
+    ("run_followups", ("GET", "/v1/runs/{run_id}/followups")),
 '''
             text = text.replace(cap_anchor, capabilities, 1)
             changes.append("device security capabilities")
