@@ -26,6 +26,11 @@ import uuid
 import wave
 
 try:
+    import websockets
+except ImportError:  # progress is optional; the job still runs without it
+    websockets = None
+
+try:
     # Canonical source: scripts/hermes_hub_gateway/triage.py (kept byte-identical).
     import triage as _triage_mod
 except ImportError:
@@ -2640,15 +2645,26 @@ def snap_video_dims(workflow: dict) -> list:
 
 async def comfy_submit(workflow: dict) -> str | None:
     code, body = await _http_async(
-        "POST", media_base() + "/prompt", {"prompt": workflow}, timeout=60
+        "POST", media_base() + "/prompt",
+        {"prompt": workflow, "client_id": _comfy_client_id}, timeout=60
     )
     if code != 200:
         log.warning("ComfyUI submit rc=%s body=%s", code, body[-300:])
         return None
     try:
-        return json.loads(body).get("prompt_id")
+        prompt_id = json.loads(body).get("prompt_id")
     except (json.JSONDecodeError, AttributeError):
         return None
+    if prompt_id:
+        total, ids = _comfy_sampler_shape(workflow)
+        if total > 0:
+            _comfy_prompt_totals[str(prompt_id)] = total
+            _comfy_prompt_nodes[str(prompt_id)] = ids
+            if len(_comfy_prompt_totals) > 128:
+                for old in list(_comfy_prompt_totals)[:32]:
+                    _comfy_prompt_totals.pop(old, None)
+                    _comfy_prompt_nodes.pop(old, None)
+    return prompt_id
 
 
 async def comfy_history(prompt_id: str) -> dict | None:
@@ -2660,6 +2676,167 @@ async def comfy_history(prompt_id: str) -> dict | None:
         return data.get(prompt_id)
     except (json.JSONDecodeError, AttributeError):
         return None
+
+
+_comfy_client_id = uuid.uuid4().hex
+_comfy_progress: dict[str, dict] = {}
+
+
+def _comfy_progress_ratio_from_nodes(nodes: object) -> float | None:
+    """Weighted value/max over the active nodes of one ComfyUI prompt."""
+    if not isinstance(nodes, dict) or not nodes:
+        return None
+    total = 0.0
+    maximum = 0.0
+    for node in nodes.values():
+        if not isinstance(node, dict):
+            continue
+        try:
+            value = float(node.get("value") or 0)
+            top = float(node.get("max") or 0)
+        except (TypeError, ValueError):
+            continue
+        if top <= 1:  # loaders/encoders report 1/1; only real steps matter
+            continue
+        total += min(max(value, 0.0), top)
+        maximum += top
+    return max(0.0, min(1.0, total / maximum)) if maximum > 0 else None
+
+
+_comfy_prompt_totals: dict[str, float] = {}
+_comfy_prompt_nodes: dict[str, set[str]] = {}
+
+
+def _comfy_sampler_shape(workflow: dict) -> tuple[float, set[str]]:
+    """Total sampler steps and node ids, so a two-stage KSampler counts 0..100 once."""
+    total = 0.0
+    ids: set[str] = set()
+    if not isinstance(workflow, dict):
+        return total, ids
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict) or "KSampler" not in str(node.get("class_type") or ""):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        try:
+            steps = float(inputs.get("steps") or 0)
+        except (TypeError, ValueError):
+            continue
+        if steps > 0:
+            total += steps
+            ids.add(str(node_id))
+    return total, ids
+
+
+def _comfy_progress_ratio_for_prompt(prompt_id: str | None, nodes: object) -> float | None:
+    if not prompt_id or not isinstance(nodes, dict) or not nodes:
+        return None
+    pid = str(prompt_id)
+    total = _comfy_prompt_totals.get(pid)
+    ids = _comfy_prompt_nodes.get(pid)
+    if total and ids:
+        value = 0.0
+        for node_id in ids:
+            node = nodes.get(node_id)
+            if not isinstance(node, dict):
+                continue
+            try:
+                current = float(node.get("value") or 0)
+                top = float(node.get("max") or 0)
+            except (TypeError, ValueError):
+                continue
+            if top > 0:
+                value += min(max(current, 0.0), top)
+        return max(0.0, min(1.0, value / total))
+    return _comfy_progress_ratio_from_nodes(nodes)
+
+
+def _remember_comfy_progress(prompt_id: str | None, ratio: float, done: bool = False) -> None:
+    if not prompt_id:
+        return
+    _comfy_progress[str(prompt_id)] = {
+        "ratio": max(0.0, min(1.0, float(ratio))),
+        "done": bool(done),
+        "ts": time.time(),
+    }
+    if len(_comfy_progress) > 128:
+        for old in sorted(_comfy_progress, key=lambda k: _comfy_progress[k].get("ts", 0))[:32]:
+            _comfy_progress.pop(old, None)
+
+
+def comfy_progress_ratio(prompt_id: str | None) -> float | None:
+    if not prompt_id:
+        return None
+    entry = _comfy_progress.get(str(prompt_id))
+    if not entry:
+        return None
+    try:
+        return float(entry.get("ratio", 0.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _comfy_ws_url() -> str:
+    base = media_base()
+    if base.startswith("https://"):
+        return "wss://" + base[len("https://"):] + "/ws?clientId=" + _comfy_client_id
+    if base.startswith("http://"):
+        return "ws://" + base[len("http://"):] + "/ws?clientId=" + _comfy_client_id
+    return "ws://" + base + "/ws?clientId=" + _comfy_client_id
+
+
+async def comfy_progress_listener() -> None:
+    """Follow ComfyUI WebSocket events and keep real sampler progress per prompt."""
+    if websockets is None:
+        log.warning("websockets non installato: progresso ComfyUI in tempo reale disabilitato")
+        return
+    while True:
+        try:
+            async with websockets.connect(
+                _comfy_ws_url(),
+                open_timeout=5,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=16 * 1024 * 1024,
+                max_queue=256,
+            ) as ws:
+                log.info("ComfyUI progress websocket connesso")
+                async for raw in ws:
+                    if not isinstance(raw, str):
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    typ = str(msg.get("type") or "")
+                    data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+                    pid = data.get("prompt_id") or _state.get("current_prompt_id")
+                    if typ == "progress_state":
+                        ratio = _comfy_progress_ratio_for_prompt(pid, data.get("nodes"))
+                        if ratio is not None:
+                            _remember_comfy_progress(pid, ratio)
+                    elif typ == "progress":
+                        try:
+                            value = float(data.get("value") or 0)
+                            top = float(data.get("max") or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if top > 0:
+                            _remember_comfy_progress(pid, value / top)
+                    elif typ == "execution_start":
+                        _remember_comfy_progress(pid, 0.0)
+                    elif typ == "executing" and data.get("node") is None:
+                        _remember_comfy_progress(pid, 1.0, done=True)
+                    elif typ in ("execution_success", "execution_error", "execution_interrupted"):
+                        _remember_comfy_progress(pid, 1.0, done=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - ComfyUI can be down between jobs
+            log.debug("ComfyUI progress websocket offline: %s", exc)
+        await asyncio.sleep(5)
 
 
 async def run_media_job(job: dict) -> bool:
@@ -2690,6 +2867,7 @@ async def run_media_job(job: dict) -> bool:
     log.info("job %s prompt %s started", jid, prompt_id)
     _state["current_prompt_id"] = prompt_id
     update_job(jid, status="running", progress=0.05, phase="submitted")
+    last_progress = 0.05
     deadline = time.monotonic() + timeout
     poll = float(CONFIG["media"].get("poll_interval", 2.0))
     gone_timeout = float(CONFIG["switching"].get("media_gone_timeout", 120))
@@ -2702,8 +2880,14 @@ async def run_media_job(job: dict) -> bool:
         polls += 1
         for g in await asyncio.to_thread(gpu_snapshot):
             vram_peak = max(vram_peak, float(g.get("memory_used_mb", 0)))
-        if polls % 5 == 1:
-            update_job(jid, progress=0.5, vram_peak_mb=vram_peak)
+        ratio = comfy_progress_ratio(prompt_id)
+        if ratio is not None:
+            target = 0.05 + 0.90 * ratio
+            if target >= last_progress + 0.005:
+                update_job(jid, progress=min(target, 0.95), vram_peak_mb=vram_peak)
+                last_progress = min(target, 0.95)
+        elif polls % 5 == 1:
+            update_job(jid, vram_peak_mb=vram_peak)
         if (get_job(jid) or {}).get("status") == "cancelled":
             await comfy_cancel(prompt_id)
             return False
@@ -4515,11 +4699,12 @@ async def browse_library(request: Request, _: None = Depends(require_key)) -> di
 # Strong reference to the worker task. asyncio holds only weak refs to# bare create_task() handles: without this the GC silently collects the
 # worker mid-run (observed live: queue stalls, no logs, restart revives).
 _worker_task: "asyncio.Task[None] | None" = None
+_comfy_progress_task: "asyncio.Task[None] | None" = None
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    global _worker_task
+    global _worker_task, _comfy_progress_task
     _ensure_log_handler()
     if not str(CONFIG.get("api_key") or ""):
         # Fail-fast visibile: senza chiave le rotte protette rispondono
@@ -4529,6 +4714,7 @@ async def on_startup() -> None:
     _db_conn()
     cleanup_old_artifacts()
     _worker_task = asyncio.create_task(worker_loop())
+    _comfy_progress_task = asyncio.create_task(comfy_progress_listener())
     log.info("hermes-gpu-manager starting, desired=%s", _state["desired_mode"])
 
 

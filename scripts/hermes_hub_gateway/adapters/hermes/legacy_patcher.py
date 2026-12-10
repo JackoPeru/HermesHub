@@ -12288,7 +12288,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             auth = request.headers.get("Authorization")
             if auth:
                 headers["Authorization"] = auth
-            timeout = _aio.ClientTimeout(total=12)
+            timeout = _aio.ClientTimeout(total=20)
             async with _aio.ClientSession(timeout=timeout) as session:
                 async with session.post(
                     url,
@@ -12296,6 +12296,11 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
                         "messages": [{"role": "user", "content": prompt}],
                         "max_tokens": 220,
                         "temperature": 0.7,
+                        # Same fast-path shape the jarvis reactor uses: reasoning
+                        # burns the whole budget in thinking and returns an empty
+                        # body (observed: 12s timeout, chips never rendered).
+                        "reasoning_effort": "off",
+                        "chat_template_kwargs": {"enable_thinking": False},
                         "stream": False,
                     },
                     headers=headers,
