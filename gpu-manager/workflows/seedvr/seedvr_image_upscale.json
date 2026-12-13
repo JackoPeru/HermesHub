@@ -1,0 +1,139 @@
+{
+ "10": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{INPUT_IMAGE}}"
+  }
+ },
+ "20": {
+  "class_type": "ImageScaleBy",
+  "inputs": {
+   "image": [
+    "10",
+    0
+   ],
+   "scale_by": 2,
+   "upscale_method": "lanczos"
+  }
+ },
+ "30": {
+  "class_type": "SeedVR2Preprocess",
+  "inputs": {
+   "resized_images": [
+    "20",
+    0
+   ]
+  }
+ },
+ "40": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+  }
+ },
+ "50": {
+  "class_type": "VAEEncodeTiled",
+  "inputs": {
+   "overlap": 128,
+   "pixels": [
+    "30",
+    0
+   ],
+   "temporal_overlap": 8,
+   "temporal_size": 64,
+   "tile_size": 512,
+   "vae": [
+    "40",
+    0
+   ]
+  }
+ },
+ "60": {
+  "class_type": "SeedVR2Conditioning",
+  "inputs": {
+   "model": [
+    "70",
+    0
+   ],
+   "vae_conditioning": [
+    "50",
+    0
+   ]
+  }
+ },
+ "70": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "80": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 1.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "50",
+    0
+   ],
+   "model": [
+    "70",
+    0
+   ],
+   "negative": [
+    "60",
+    1
+   ],
+   "positive": [
+    "60",
+    0
+   ],
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "seed": 42,
+   "steps": 1
+  }
+ },
+ "90": {
+  "class_type": "VAEDecodeTiled",
+  "inputs": {
+   "overlap": 128,
+   "samples": [
+    "80",
+    0
+   ],
+   "temporal_overlap": 8,
+   "temporal_size": 64,
+   "tile_size": 512,
+   "vae": [
+    "40",
+    0
+   ]
+  }
+ },
+ "100": {
+  "class_type": "SeedVR2PostProcessing",
+  "inputs": {
+   "color_correction_method": "lab",
+   "images": [
+    "90",
+    0
+   ],
+   "original_resized_images": [
+    "20",
+    0
+   ]
+  }
+ },
+ "110": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "ups",
+   "images": [
+    "100",
+    0
+   ]
+  }
+ }
+}

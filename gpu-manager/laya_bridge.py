@@ -90,6 +90,8 @@ LAYA_QUESTIONS = {
             "llm_ready": "caricare o tenere pronto l LLM, la chat, tabby o qwen",
             "activate_comfy": "attivare o usare ComfyUI per generare immagini o video",
             "auto_mode": "tornare alla modalita automatica",
+            "flash_model": "caricare o usare Flash-Next come modello LLM",
+            "tabby_model": "caricare o usare il 27B (Tabby) come modello LLM",
             "direct_mode": "usare ComfyUI diretto, solo se dice diretto o direct",
             "gaming_mode": "giocare, avviare il gioco o la modalita gaming",
             "status": "chiedere lo stato del sistema, cosa succede",
@@ -103,6 +105,8 @@ CHOICE_TO_INTENT = {
     "llm_ready": ("mode", "LLM"),
     "activate_comfy": ("mode", "MEDIA"),
     "auto_mode": ("mode", "AUTO"),
+    "flash_model": ("llm_backend", "flash"),
+    "tabby_model": ("llm_backend", "tabby"),
     "direct_mode": ("mode", "DIRECT"),
     "gaming_mode": ("mode", "GAMING"),
     "status": ("status", None),
@@ -293,6 +297,12 @@ def classify_text(text: str) -> dict:
             target in low for target in _REBOOT_TARGETS
         ):
             return {"intent": "reboot", "mode": None}
+        if re.search(r"\bflash\b", low):
+            return {"intent": "llm_backend", "mode": "flash"}
+        model_verbs = ("carica", "caricare", "usa", "usare", "passa", "passare",
+                       "metti", "mettere", "modello", "backend", "switch", "torna")
+        if any(k in low for k in ("27b", "27 b", "tabby")) and any(v in low for v in model_verbs):
+            return {"intent": "llm_backend", "mode": "tabby"}
         for mode, keywords in _MODE_KEYWORDS:
             for keyword in keywords:
                 if keyword in low:
@@ -593,12 +603,31 @@ def force_mode(cfg: dict, mode: str, reason: str, http=http_json, runner=run_cmd
     return {"ok": False, "stage": "manager_down", "status": code}
 
 
+def switch_backend(cfg: dict, backend: str, reason: str, http=http_json) -> dict:
+    """Chiede al manager di caricare flash o tabby via /llm/switch."""
+    name = str(backend or "").strip().lower()
+    if name not in ("flash", "tabby"):
+        return {"ok": False, "stage": "bad_backend", "error": f"backend sconosciuto: {name}"}
+    url = str(cfg.get("manager_url", "")).rstrip("/") + "/llm/switch"
+    code, data = http("POST", url, {"backend": name}, _auth_headers(cfg), 180)
+    if code == 200:
+        return {"ok": True, "stage": "switched", "backend": name, "status": code, "manager": data}
+    detail = ""
+    if isinstance(data, dict):
+        detail = str(data.get("detail") or data.get("error") or "")[:200]
+    return {"ok": False, "stage": "switch_failed", "backend": name, "status": code, "error": detail}
+
+
 def _classify_segment(cfg: dict, segment: str, http=http_json) -> dict:
     """Puro-ish/testabile: un segmento -> {intent, mode, backend, choice}."""
     backend = "rules"
     intent: str | None = None
     mode: str | None = None
     choice = ""
+    early = classify_text(segment)
+    if early.get("intent") == "llm_backend":
+        return {"intent": "llm_backend", "mode": early.get("mode"),
+                "backend": "rules", "choice": ""}
     try:
         laya_ok, choice, confidence = ask_laya(cfg, segment, http)
     except Exception:  # noqa: BLE001
@@ -643,6 +672,17 @@ def _handle_single(cfg: dict, text: str, *, execute: bool = True, http=http_json
         return {"ok": restarted, "reply": reply, "intent": "reboot", "mode": None,
                 "backend": backend, "manager_reachable": restarted, "executed": True}
 
+    if intent == "llm_backend" and mode in ("flash", "tabby"):
+        if not execute:
+            return {"ok": True, "intent": "llm_backend", "mode": mode,
+                    "backend": backend, "reply": f"Ok, caricherei {mode}.", "executed": False}
+        outcome = switch_backend(cfg, mode, text, http)
+        ok = bool(outcome.get("ok"))
+        label = "Flash-Next" if mode == "flash" else "il 27B (Tabby)"
+        return {"ok": ok, "intent": "llm_backend", "mode": mode,
+                "backend": backend, "executed": True, "manager": outcome,
+                "reply": (f"Fatto: ora uso {label}." if ok else f"Switch a {label} fallito.")}
+
     if intent != "mode" or mode is None:
         return {"ok": False, "intent": "unknown", "mode": None, "backend": backend,
                 "reply": compose_reply("", {"stage": "bad_mode"})}
@@ -672,6 +712,7 @@ LAYA_SUBMIT_PRESETS = {
     "create_image": "image",
     "edit_image": "image",
     "journey_video_preview": "video",
+    "journey_video_preview_fl": "video",
     "journey_video_quality": "video",
     "journey_video_first_last": "video",
     "journey_video_reference": "video",
@@ -699,7 +740,10 @@ def submit_preset_job(cfg: dict, preset: str, params: dict | None, http=http_jso
     if isinstance(prompt, str) and len(prompt) > LAYA_SUBMIT_MAX_PROMPT_CHARS:
         return {"ok": False, "error": "prompt troppo lungo", "status": 413}
     url = str(cfg.get("manager_url", "")).rstrip("/") + f"/jobs/{kind}"
-    code, data = http("POST", url, {"preset": name, "params": clean}, _auth_headers(cfg), 30)
+    # Il manager moderno legge body["parameters"] (params è storicato solo come
+    # alias per i campi top-level). Mandarle entrambe: compatibile con qualunque
+    # versione del manager; senza, i parametri vengono scaricati in silenzio.
+    code, data = http("POST", url, {"preset": name, "params": clean, "parameters": clean}, _auth_headers(cfg), 30)
     if code in (200, 202) and isinstance(data, dict) and data.get("job_id"):
         return {"ok": True, "job_id": data["job_id"], "status": data.get("status", "queued"),
                 "preset": name, "code": code}
@@ -747,9 +791,11 @@ def handle_command(cfg: dict, text: str, *, execute: bool = True, http=http_json
                 previews.append("mostrerei lo stato")
             elif found["intent"] == "reboot":
                 previews.append("riavvierei il manager")
+            elif found["intent"] == "llm_backend" and found.get("mode"):
+                previews.append(f"caricherei {found['mode']}")
             else:
                 previews.append(f"non ho capito {seg!r}")
-        ok = all(f["intent"] in ("mode", "status", "reboot") for f in classified)
+        ok = all(f["intent"] in ("mode", "status", "reboot", "llm_backend") for f in classified)
         actions = [dict(segment=seg, intent=f["intent"], mode=f["mode"],
                         backend=f["backend"], executed=False)
                    for seg, f in zip(segments, classified)]
@@ -776,6 +822,14 @@ def handle_command(cfg: dict, text: str, *, execute: bool = True, http=http_json
                 "backend": found["backend"],
                 "ok": restarted,
                 "reply": "Manager riavviato, torna tra poco." if restarted else "Riavvio manager fallito.",
+                "executed": True,
+            })
+        elif found["intent"] == "llm_backend" and found.get("mode"):
+            outcome = switch_backend(cfg, found["mode"], seg, http)
+            actions.append({
+                "segment": seg, "intent": "llm_backend", "mode": found["mode"],
+                "backend": found["backend"], "ok": bool(outcome.get("ok")),
+                "reply": ("Fatto." if outcome.get("ok") else "Switch fallito."),
                 "executed": True,
             })
         elif found["intent"] == "mode" and found["mode"]:

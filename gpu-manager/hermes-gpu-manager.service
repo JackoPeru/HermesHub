@@ -11,6 +11,7 @@ Group=matteo
 # manager.key = controllo pieno (laya), app.key = ruolo app.
 LoadCredential=manager.key:/etc/hermes/keys/manager.key
 LoadCredential=app.key:/etc/hermes/keys/app.key
+LoadCredential=jarvis.key:/etc/hermes/keys/jarvis.key
 WorkingDirectory=/opt/hermes/gpu-manager
 ExecStart=/opt/hermes/gpu-manager/venv/bin/python /opt/hermes/gpu-manager/manager.py
 Restart=on-failure

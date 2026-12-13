@@ -87,6 +87,10 @@ DEFAULT_CONFIG = {
         "job_timeout_image": 1200,
         "job_timeout_video": 3600,
         "poll_interval": 2.0,
+        # Lane B opzionale: un secondo ComfyUI fissato sull'altra GPU. La
+        # macchina a stati resta singola sul primario; drain_media_queue
+        # affianca al job in coda #2 un task sulla corsia secondaria.
+        "secondary": {"service": "", "base_url": "", "startup_timeout": 300},
     },
     "switching": {
         "media_idle_timeout": 30,
@@ -205,6 +209,15 @@ def load_config() -> dict:
         cfg["app_key"] = cred_app
     elif os.environ.get("HERMES_GPU_APP_KEY"):
         cfg["app_key"] = os.environ["HERMES_GPU_APP_KEY"]
+    llm = cfg.get("llm") or {}
+    backends = llm.get("backends") or {}
+    active = llm.get("backend") or ""
+    if isinstance(backends, dict) and active in backends:
+        selected = backends.get(active) or {}
+        if isinstance(selected, dict):
+            for key in ("base_url", "service", "health_model"):
+                if selected.get(key):
+                    llm[key] = selected[key]
     return cfg
 
 
@@ -237,6 +250,41 @@ def _deep_merge(base: dict, override: dict) -> None:
 
 
 CONFIG = load_config()
+
+
+def _write_llm_state() -> None:
+    """Scrive lo stato attivo letto dal proxy :8000 (best effort)."""
+    try:
+        llm = CONFIG.get("llm") or {}
+        path = str(llm.get("state_file") or "/var/lib/hermes-gpu-manager/llm_active.json")
+        Path(path).write_text(json.dumps({
+            "backend": llm.get("backend"),
+            "base_url": llm.get("base_url"),
+            "model": llm.get("health_model"),
+        }), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("cannot write llm state: %r", exc)
+
+
+def llm_backend_name() -> str:
+    return str((CONFIG.get("llm") or {}).get("backend") or "flash")
+
+
+def apply_backend(name: str) -> dict:
+    backends = (CONFIG.get("llm") or {}).get("backends") or {}
+    selected = backends.get(name)
+    if not isinstance(selected, dict):
+        raise ValueError(f"unknown LLM backend: {name}")
+    llm = CONFIG["llm"]
+    llm["backend"] = name
+    for key in ("base_url", "service", "health_model"):
+        if selected.get(key):
+            llm[key] = selected[key]
+    _write_llm_state()
+    return {"backend": name, "base_url": llm.get("base_url"), "model": llm.get("health_model")}
+
+
+_write_llm_state()
 
 # Event store del supervisore (Fase 0). Best-effort: se l'import o l'apertura
 # falliscono il manager prosegue senza (le registrazioni diventano no-op).
@@ -333,12 +381,22 @@ MEDIA_OUTPUT_DIR = "/opt/hermes/media-output"
 PRESETS = {
     "create_image": {"kind": "image", "backend": "qwen-image-2.1", "model": "qwen_image_2.1-Q4_K", "file": "qwen/qwen-image-2.1-8gb-t2i.json"},
     "edit_image": {"kind": "image", "backend": "qwen-image-2.1", "model": "qwen_image_2.1-Q4_K", "file": "qwen/qwen-image-2.1-8gb-edit.json", "needs_input": True},
-    "journey_video_preview": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo.json"},
-    "journey_video_quality": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8", "file": "h3/i2v.json", "disabled": "DISABLED_FULLSTEPS_OOM"},
-    "journey_video_first_last": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8", "file": "h3/first_last.json", "disabled": "DISABLED_FULLSTEPS_OOM"},
+    "journey_video_preview": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo.json", "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_preview_fl": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo-fl.json", "needs_input": True, "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_t2v": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/t2v-turbo.json", "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_preview_chained": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo-916-chained.json", "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_preview_ref2va": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_ref2va_pruned_int8+turbo4", "file": "h3/i2v-turbo-ref2va.json", "needs_input": True, "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_preview_ref2va_noastro": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_ref2va_pruned_int8+turbo4-noastro", "file": "h3/i2v-turbo-ref2va-noastro.json", "needs_input": True, "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
+    "journey_video_quality": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8", "file": "h3/i2v.json", "area_cap_px": 470000, "default_width": 896, "default_height": 512},
+    "journey_video_first_last": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8", "file": "h3/first_last.json", "needs_input": True, "area_cap_px": 470000, "default_width": 896, "default_height": 512},
     "journey_video_reference": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_ref2va_pruned_int8", "file": "h3/reference.json", "disabled": "DISABLED_FULLSTEPS_OOM"},
     "journey_video_reference_fast": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_ref2va_pruned_int8+turbo4+vsa", "file": "h3/ref2va-vsa.json", "needs_input": True, "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
     "journey_video_reframe916": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_ref2va_pruned_int8", "file": "h3/ref2va-reframe-916.json", "needs_video": True, "area_cap_px": 1032192, "default_width": 768, "default_height": 1344},
+    "wan_t2v": {"kind": "video", "backend": "wan2.2", "model": "Wan2.2-T2V-A14B-Q4Ks+Q5Km", "file": "wan/wan22-t2v.json", "fps": 16, "defaults": {"cfg": 3.5, "steps": 20, "split": 10}},
+    "wan_i2v": {"kind": "video", "backend": "wan2.2", "model": "Wan2.2-I2V-A14B-Q4Ks+Q5Km", "file": "wan/wan22-i2v.json", "needs_input": True, "fps": 16, "defaults": {"cfg": 3.5, "steps": 20, "split": 10}},
+    "wan_i2v_nsfw": {"kind": "video", "backend": "wan2.2", "model": "Wan2.2-I2V-A14B-Q4Ks+Q5Km+NSFW", "file": "wan/wan22-i2v-nsfw.json", "needs_input": True, "fps": 16, "defaults": {"cfg": 3.5, "steps": 20, "split": 10}},
+    "wan_i2v_nsfw_action": {"kind": "video", "backend": "wan2.2", "model": "Wan2.2-I2V-A14B-Q4Ks+Q5Km+BJ-LoRA", "file": "wan/wan22-i2v-bj.json", "needs_input": True, "fps": 16, "defaults": {"cfg": 3.5, "steps": 20, "split": 10}},
+    "wan_i2v_fast": {"kind": "video", "backend": "wan2.2", "model": "Wan2.2-I2V-A14B-Q4Ks+Q5Km+lightx2v4", "file": "wan/wan22-i2v-fast.json", "needs_input": True, "fps": 16, "defaults": {"cfg": 1.0, "steps": 4, "split": 2}},
 }
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
@@ -363,6 +421,9 @@ ALLOWED_NODE_CLASSES = frozenset({
     "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3BandAVLatent",
     "H3MultiStream",
     "MiniMaxH3SigmaShift", "Ref2VAVSAGatePatch",
+    # Wan2.2 nativi (2026-12-02): expert High/Low GGUF + sampling MoE in due step.
+    "WanImageToVideo", "EmptyHunyuanLatentVideo", "ModelSamplingSD3",
+    "CLIPLoaderGGUF", "CLIPTextEncode", "KSamplerAdvanced",
 })
 
 # Cap anti-OOM per i workflow raw/custom: stessa soglia dei preset video per
@@ -476,6 +537,10 @@ def render_preset(preset: str, params: dict, job_id: str) -> tuple[dict | None, 
     except FileNotFoundError:
         return None, f"workflow template missing: {spec['file']}"
     params = dict(params or {})
+    # Default per-preset (merge prima del mapping): solo gli slot che il
+    # template espone come placeholder; il chiamante puo' sempre sovrascriverli.
+    for _dk, _dv in (spec.get("defaults") or {}).items():
+        params.setdefault(str(_dk), _dv)
     # Anti-OOM: cap d'area su TUTTI i video (qualsiasi durata) a 480p max.
     # Anche i clip <=8s ad alta risoluzione (fino a 2048px) esauriscono i
     # 30GB di RAM e uccidono il server. I template sono già fissi a fps
@@ -541,8 +606,15 @@ def render_preset(preset: str, params: dict, job_id: str) -> tuple[dict | None, 
     except (TypeError, ValueError):
         duration = 0
     if duration > 0:
-        grid_len = ((int(duration * 24) - 5 + 16) // 17) * 17 + 5
-        mapping["LENGTH"] = str(max(22, min(3600, grid_len)))
+        if spec.get("fps"):
+            # Preset con fps esplicito (Wan2.2 = 16 fps reali): frame count =
+            # duration*fps agganciato alla griglia temporale del VAE (4n+1).
+            _fps = float(spec["fps"])
+            _n = max(1, round((duration * _fps - 1) / 4))
+            mapping["LENGTH"] = str(max(5, min(3600, _n * 4 + 1)))
+        else:
+            grid_len = ((int(duration * 24) - 5 + 16) // 17) * 17 + 5
+            mapping["LENGTH"] = str(max(22, min(3600, grid_len)))
     else:
         mapping["LENGTH"] = _num(params.get("length", 124), 124, 22, 3600)
     for key, value in params.items():
@@ -560,7 +632,7 @@ def render_preset(preset: str, params: dict, job_id: str) -> tuple[dict | None, 
     input_images = params.get("input_images") or []
     if isinstance(input_images, str):
         input_images = [input_images]
-    for idx, src in enumerate(input_images[:4], start=1):
+    for idx, src in enumerate(input_images[:10], start=1):
         src_path = Path(str(src))
         if not src_path.is_file():
             return None, f"input image missing: {src}"
@@ -584,6 +656,10 @@ def render_preset(preset: str, params: dict, job_id: str) -> tuple[dict | None, 
         dest = Path(str(CONFIG["media"].get("input_dir", "/opt/hermes/runtimes/comfyui/app/input"))) / dest_name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_path, dest)
+        # cleanup_old_artifacts lavora per mtime: copy2 conserva l'mtime del
+        # sorgente, quindi un input copiato da una foto vecchia viene potato
+        # mentre il job e' in coda (LoadImage: "Invalid image file").
+        os.utime(dest, None)
         staged.append(dest_name)
         mapping[f"INPUT_IMAGE_{idx}"] = dest_name
     if staged:
@@ -617,6 +693,7 @@ def render_preset(preset: str, params: dict, job_id: str) -> tuple[dict | None, 
                            "/opt/hermes/runtimes/comfyui/app/input"))) / dest_vname
         dest_v.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_path, dest_v)
+        os.utime(dest_v, None)
         mapping["INPUT_VIDEO"] = dest_vname
     elif spec.get("needs_video"):
         return None, f"preset {preset} needs one input video in input_video"
@@ -828,6 +905,12 @@ def _http(method: str, url: str, payload: dict | None = None, timeout: int = 15)
     try:
         data = None
         headers = {"Content-Type": "application/json"}
+        try:  # engine key: solo verso llm.base_url, mai verso altri servizi
+            _ek = str(((CONFIG.get("llm") or {}).get("api_key")) or "")
+            if _ek and url.startswith(str(CONFIG["llm"].get("base_url", "")).rstrip("/")):
+                headers["Authorization"] = "Bearer " + _ek
+        except Exception:
+            pass
         if payload is not None:
             data = json.dumps(payload).encode()
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -912,6 +995,7 @@ _MANAGED_CUDA_UNITS = (
     "hermes-tabby.service",
     "hermes-comfyui.service",
     "hermes-comfyui-direct.service",
+    "hermes-comfyui-b.service",
     "hermes-kokoro-tts.service",
     "uninote-stt.service",
     "hermes-laya.service",
@@ -938,7 +1022,8 @@ def _pid_service_owned(pid: int) -> bool:
 # Unita' systemd proprietarie dei backend CUDA, per attribuire la VRAM al
 # backend vero invece che al totale (un modello video in Comfy non e' "LLM").
 _LLM_CUDA_UNITS = ("hermes-tabby.service", "hermes-strata.service")
-_MEDIA_CUDA_UNITS = ("hermes-comfyui.service", "hermes-comfyui-direct.service")
+_MEDIA_CUDA_UNITS = ("hermes-comfyui.service", "hermes-comfyui-direct.service",
+                     "hermes-comfyui-b.service")
 # Pattern cmdline (fallback quando il cgroup non risolve, es. processi figli
 # fuori dalle unit). Ordine: prima LLM, poi media; lowercase entrambi i lati.
 _LLM_CMD_PATTERNS = ("exllamav3", "tabby", "llama-server", "llama_cpp", "llamacpp", "strata")
@@ -1103,6 +1188,42 @@ def media_base() -> str:
     return str(CONFIG["media"]["base_url"]).rstrip("/")
 
 
+def media_b_cfg() -> dict:
+    sec = CONFIG["media"].get("secondary") or {}
+    return sec if isinstance(sec, dict) else {}
+
+
+def media_b_enabled() -> bool:
+    return bool(media_b_cfg().get("service")) and bool(media_b_cfg().get("base_url"))
+
+
+def media_b_base() -> str:
+    return str(media_b_cfg().get("base_url") or "").rstrip("/")
+
+
+# Lane B (seconda GPU): task del job in coda #2 + suo listener di progresso.
+_lane_b_task = None
+_lane_b_ws_task = None
+_lane_b: dict = {}
+
+
+async def stop_media_b() -> None:
+    """Best-effort: ferma la corsia secondaria e fallisce il suo job."""
+    global _lane_b_task, _lane_b_ws_task
+    jid = _lane_b.get("job_id")
+    if jid and (get_job(jid) or {}).get("status") in ("queued", "running"):
+        update_job(jid, status="failed", error="lane-B stopped by mode change")
+    _lane_b.clear()
+    if _lane_b_task is not None:
+        _lane_b_task.cancel()
+        _lane_b_task = None
+    if _lane_b_ws_task is not None:
+        _lane_b_ws_task.cancel()
+        _lane_b_ws_task = None
+    if media_b_enabled():
+        await systemctl("stop", str(media_b_cfg()["service"]))
+
+
 async def llm_online() -> bool:
     code, _ = await _http_async("GET", llm_base() + "/v1/models", timeout=10)
     return code == 200
@@ -1200,7 +1321,21 @@ SERVING_PROBE_TIMEOUT = 45
 
 
 async def _llm_serving_probe(timeout: int) -> bool:
-    """Una vera completion da 1 token: 200 + choices[0].message.content non-blank."""
+    """Flash: /v1/models dice loaded (un prefill lungo non e' un backend morto).
+    Tabby: una vera completion da 1 token (pesi residenti ma modello sganciato = 503)."""
+    if llm_backend_name() == "flash":
+        try:
+            code, body = await _http_async("GET", llm_base() + "/v1/models", timeout=timeout)
+            if code != 200 or not body:
+                return False
+            data = json.loads(body)
+            for m in data.get("data") or []:
+                status = m.get("status") if isinstance(m, dict) else None
+                if isinstance(status, dict) and status.get("value") == "loaded":
+                    return True
+            return False
+        except Exception:  # noqa: BLE001 - qualunque errore = non serve
+            return False
     try:
         code, body = await _http_async(
             "POST",
@@ -1208,8 +1343,9 @@ async def _llm_serving_probe(timeout: int) -> bool:
             {
                 "model": str(CONFIG["llm"].get("health_model") or "hermes-agent"),
                 "messages": [{"role": "user", "content": "Reply with OK"}],
-                "max_tokens": 2,
+                "max_tokens": 8 if llm_backend_name() == "flash" else 2,
                 "stream": False,
+                **({"reasoning_effort": "none"} if llm_backend_name() == "flash" else {}),
             },
             timeout=timeout,
         )
@@ -1255,11 +1391,12 @@ async def llm_serving(timeout: int = SERVING_PROBE_TIMEOUT) -> bool:
     return ok
 
 
-async def media_online() -> bool:
-    code, _ = await _http_async("GET", media_base() + "/system_stats", timeout=10)
+async def media_online(base: str | None = None) -> bool:
+    base = base or media_base()
+    code, _ = await _http_async("GET", base + "/system_stats", timeout=10)
     if code == 200:
         return True
-    code, _ = await _http_async("GET", media_base() + "/prompt", timeout=10)
+    code, _ = await _http_async("GET", base + "/prompt", timeout=10)
     return code in (200, 405)
 
 
@@ -1324,6 +1461,11 @@ async def service_active_user(unit: str) -> bool:
 
 
 async def unload_llm() -> bool:
+    if llm_backend_name() != "tabby":
+        ok = await systemctl("stop", str(CONFIG["llm"]["service"]), timeout=180)
+        log.info("%s service stop rc=%s", llm_backend_name(), ok)
+        _emit("llm", f"{llm_backend_name()} unload", data={"ok": ok})
+        return ok
     code, body = await _http_async("POST", llm_base() + "/v1/model/unload", {}, timeout=120)
     if code == 200:
         log.info("TabbyAPI unload accepted")
@@ -1502,10 +1644,10 @@ async def wait_llm_online(timeout: int) -> bool:
     return False
 
 
-async def wait_media_online(timeout: int) -> bool:
+async def wait_media_online(timeout: int, base: str | None = None) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if await media_online():
+        if await media_online(base):
             return True
         await asyncio.sleep(5)
     return False
@@ -1520,6 +1662,7 @@ async def llm_test_request() -> bool:
             "messages": [{"role": "user", "content": "Reply with OK"}],
             "max_tokens": 4,
             "stream": False,
+            **({"reasoning_effort": "none"} if llm_backend_name() == "qwen4" else {}),
         },
         timeout=180,
     )
@@ -1746,6 +1889,7 @@ async def _supervisor_snapshot() -> dict:
         "last_error": str(_state.get("last_error", "") or ""),
         "current_job": _state.get("current_job"),
         "current_prompt_id": _state.get("current_prompt_id"),
+        "lane_b_job": _lane_b.get("job_id"),
         "queue_len": len(queued_jobs()),
         "llm_loaded": probes["llm_loaded"],
         "llm_serving": probes["llm_serving"],
@@ -2156,10 +2300,28 @@ async def transition_to_media() -> bool:
     return True
 
 
+async def load_tabby_model() -> bool:
+    backends = (CONFIG.get("llm") or {}).get("backends") or {}
+    tabby = backends.get("tabby") or {}
+    base = str(tabby.get("base_url") or "http://127.0.0.1:8010").rstrip("/")
+    model = str(tabby.get("health_model") or "Qwen3.8-27B-Uncensored-EXL3-3.07bpw")
+    code, body = await _http_async("POST", base + "/v1/model/load", {"model_name": model}, timeout=600)
+    if code == 200:
+        log.info("Tabby model load accepted")
+        return True
+    low = (body or "").lower()
+    if code in (400, 409, 503) and ("already" in low or "loaded" in low):
+        log.info("Tabby model already loaded (rc=%s)", code)
+        return True
+    log.warning("Tabby load rc=%s body=%s", code, body[-300:])
+    return False
+
+
 async def transition_to_llm() -> bool:
     """MEDIA_* -> LLM_READY with health check. Returns True on success."""
     set_state("MEDIA_STOPPING")
     await systemctl("stop", str(CONFIG["media"]["service"]))
+    await stop_media_b()
     await systemctl("stop", direct_service_name())
     await systemctl("stop", gaming_service_name())
     for extra in gaming_extra_services():
@@ -2170,8 +2332,12 @@ async def transition_to_llm() -> bool:
         await cleanup_stray_cuda()
     set_state("LLM_LOADING")
     if not await systemctl("restart", str(CONFIG["llm"]["service"])):
-        set_state("ERROR", "Tabby restart failed")
+        set_state("ERROR", "LLM restart failed")
         return False
+    if llm_backend_name() == "tabby":
+        if not await load_tabby_model():
+            set_state("ERROR", "Tabby model load failed")
+            return False
     if not await wait_llm_online(int(CONFIG["llm"]["startup_timeout"])):
         set_state("ERROR", "Tabby reload timeout")
         return False
@@ -2307,7 +2473,11 @@ async def ensure_voice_up(force_warm: bool = False) -> None:
             await systemctl_user("start", svc)
     if not force_warm and time.monotonic() - float(_state.get("voice_warm_ts") or 0.0) < 600:
         return
+    deadline = time.monotonic() + 60.0
     problems = await asyncio.to_thread(_voice_warm_sync)
+    while problems and time.monotonic() < deadline:
+        await asyncio.sleep(1.0)
+        problems = await asyncio.to_thread(_voice_warm_sync)
     if problems:
         log.warning("voice warmup issues: %s", problems)
     else:
@@ -2340,6 +2510,7 @@ async def transition_to_direct() -> bool:
     # Never run both backends: the agent headless Comfy goes first, then
     # voice (every GB counts for the direct session too).
     await systemctl("stop", str(CONFIG["media"]["service"]))
+    await stop_media_b()
     await stop_voice()
     current = _state.get("current_job")
     if current:
@@ -2492,6 +2663,7 @@ async def transition_to_gaming() -> bool:
     # (every GB counts for the emulator + NVENC too).
     await systemctl("stop", str(CONFIG["media"]["service"]))
     await systemctl("stop", direct_service_name())
+    await stop_media_b()
     await stop_voice()
     current = _state.get("current_job")
     if current:
@@ -2643,9 +2815,9 @@ def snap_video_dims(workflow: dict) -> list:
 
 # --------------------------------------------------------------- comfyui ---
 
-async def comfy_submit(workflow: dict) -> str | None:
+async def comfy_submit(workflow: dict, base: str | None = None) -> str | None:
     code, body = await _http_async(
-        "POST", media_base() + "/prompt",
+        "POST", (base or media_base()) + "/prompt",
         {"prompt": workflow, "client_id": _comfy_client_id}, timeout=60
     )
     if code != 200:
@@ -2667,8 +2839,8 @@ async def comfy_submit(workflow: dict) -> str | None:
     return prompt_id
 
 
-async def comfy_history(prompt_id: str) -> dict | None:
-    code, body = await _http_async("GET", media_base() + f"/history/{prompt_id}", timeout=30)
+async def comfy_history(prompt_id: str, base: str | None = None) -> dict | None:
+    code, body = await _http_async("GET", (base or media_base()) + f"/history/{prompt_id}", timeout=30)
     if code != 200:
         return None
     try:
@@ -2777,8 +2949,8 @@ def comfy_progress_ratio(prompt_id: str | None) -> float | None:
         return None
 
 
-def _comfy_ws_url() -> str:
-    base = media_base()
+def _comfy_ws_url(base: str | None = None) -> str:
+    base = (base or media_base()).rstrip("/")
     if base.startswith("https://"):
         return "wss://" + base[len("https://"):] + "/ws?clientId=" + _comfy_client_id
     if base.startswith("http://"):
@@ -2786,15 +2958,20 @@ def _comfy_ws_url() -> str:
     return "ws://" + base + "/ws?clientId=" + _comfy_client_id
 
 
-async def comfy_progress_listener() -> None:
-    """Follow ComfyUI WebSocket events and keep real sampler progress per prompt."""
+async def comfy_progress_listener(base: str | None = None) -> None:
+    """Follow ComfyUI WebSocket events and keep real sampler progress per prompt.
+
+    ComfyUI sends ``progress_state`` (value/max for every active node) and the
+    legacy ``progress`` event. The manager polls /history for completion; this
+    task supplies the percentage in between instead of the old hardcoded 50%.
+    """
     if websockets is None:
         log.warning("websockets non installato: progresso ComfyUI in tempo reale disabilitato")
         return
     while True:
         try:
             async with websockets.connect(
-                _comfy_ws_url(),
+                _comfy_ws_url(base),
                 open_timeout=5,
                 ping_interval=20,
                 ping_timeout=20,
@@ -2839,7 +3016,7 @@ async def comfy_progress_listener() -> None:
         await asyncio.sleep(5)
 
 
-async def run_media_job(job: dict) -> bool:
+async def run_media_job(job: dict, lane_base: str | None = None) -> bool:
     """Execute one job on ComfyUI. Returns True on success."""
     jid = job["job_id"]
     kind = job["kind"]
@@ -2860,12 +3037,15 @@ async def run_media_job(job: dict) -> bool:
         log.warning("job %s: dimensioni H3 snappate a multipli di 32 (nodi %s)",
                     jid, ",".join(changed_dims))
     timeout = int(CONFIG["media"]["job_timeout_video" if kind == "video" else "job_timeout_image"])
-    prompt_id = await comfy_submit(workflow)
+    prompt_id = await comfy_submit(workflow, lane_base)
     if not prompt_id:
         update_job(jid, status="failed", error="ComfyUI submit refused")
         return False
-    log.info("job %s prompt %s started", jid, prompt_id)
-    _state["current_prompt_id"] = prompt_id
+    log.info("job %s prompt %s started%s", jid, prompt_id, " (lane-B)" if lane_base else "")
+    if lane_base:
+        _lane_b["prompt_id"] = prompt_id
+    else:
+        _state["current_prompt_id"] = prompt_id
     update_job(jid, status="running", progress=0.05, phase="submitted")
     last_progress = 0.05
     deadline = time.monotonic() + timeout
@@ -2882,6 +3062,8 @@ async def run_media_job(job: dict) -> bool:
             vram_peak = max(vram_peak, float(g.get("memory_used_mb", 0)))
         ratio = comfy_progress_ratio(prompt_id)
         if ratio is not None:
+            # ComfyUI's own sampler percentage, mapped onto the job's 5..95%
+            # window; 100% is only written when the output is saved.
             target = 0.05 + 0.90 * ratio
             if target >= last_progress + 0.005:
                 update_job(jid, progress=min(target, 0.95), vram_peak_mb=vram_peak)
@@ -2889,11 +3071,11 @@ async def run_media_job(job: dict) -> bool:
         elif polls % 5 == 1:
             update_job(jid, vram_peak_mb=vram_peak)
         if (get_job(jid) or {}).get("status") == "cancelled":
-            await comfy_cancel(prompt_id)
+            await comfy_cancel(prompt_id, lane_base)
             return False
-        entry = await comfy_history(prompt_id)
+        entry = await comfy_history(prompt_id, lane_base)
         if not entry:
-            phase = await comfy_queue_state(prompt_id)
+            phase = await comfy_queue_state(prompt_id, lane_base)
             if phase in ("executing", "queued"):
                 last_seen = time.monotonic()
                 update_job(jid, phase=phase)
@@ -2906,7 +3088,7 @@ async def run_media_job(job: dict) -> bool:
                 update_job(jid, status="failed",
                            error="lost by ComfyUI: no history and prompt not queued",
                            vram_peak_mb=vram_peak)
-                await comfy_cancel(prompt_id)
+                await comfy_cancel(prompt_id, lane_base)
                 return False
             continue
         last_seen = time.monotonic()
@@ -2923,10 +3105,10 @@ async def run_media_job(job: dict) -> bool:
                        vram_peak_mb=vram_peak)
             return False
     if (get_job(jid) or {}).get("status") == "cancelled":
-        await comfy_cancel(prompt_id)
+        await comfy_cancel(prompt_id, lane_base)
         return False
     update_job(jid, status="failed", error="job timeout", vram_peak_mb=vram_peak)
-    await comfy_cancel(prompt_id)
+    await comfy_cancel(prompt_id, lane_base)
     return False
 
 
@@ -3074,20 +3256,24 @@ async def make_web_derivatives(kind: str, saved: list[str], dest_root: Path) -> 
     return out
 
 
-async def comfy_cancel(prompt_id: str) -> None:
-    await _http_async("POST", media_base() + "/interrupt", {}, timeout=15)
-    await _http_async("POST", media_base() + "/queue", {"delete": [prompt_id]}, timeout=15)
+async def comfy_cancel(prompt_id: str, base: str | None = None) -> None:
+    base = base or media_base()
+    await _http_async("POST", base + "/interrupt", {}, timeout=15)
+    await _http_async("POST", base + "/queue", {"delete": [prompt_id]}, timeout=15)
 
 
 async def comfy_clear_all() -> None:
     """Best-effort: ferma il prompt in esecuzione e svuota tutta la coda ComfyUI."""
     await _http_async("POST", media_base() + "/interrupt", {}, timeout=15)
     await _http_async("POST", media_base() + "/queue", {"clear": True}, timeout=15)
+    if media_b_enabled():
+        await _http_async("POST", media_b_base() + "/interrupt", {}, timeout=15)
+        await _http_async("POST", media_b_base() + "/queue", {"clear": True}, timeout=15)
 
 
-async def comfy_queue_state(prompt_id: str) -> str:
+async def comfy_queue_state(prompt_id: str, base: str | None = None) -> str:
     """running|queued|gone based on the live ComfyUI queue."""
-    code, body = await _http_async("GET", media_base() + "/queue", timeout=15)
+    code, body = await _http_async("GET", (base or media_base()) + "/queue", timeout=15)
     if code != 200:
         return ""
     try:
@@ -3355,11 +3541,53 @@ async def _drive() -> None:
             await restore_llm_with_retries("auto-return")
 
 
+async def run_lane_b(job: dict) -> None:
+    """Run one job on the secondary ComfyUI (other GPU). Never raises."""
+    global _lane_b_task, _lane_b_ws_task
+    jid = job["job_id"]
+    try:
+        sec = media_b_cfg()
+        if not await media_online(media_b_base()):
+            if not await systemctl("start", str(sec["service"])):
+                log.warning("lane B: service start failed; job %s back to lane A", jid)
+                return
+            tmo = int(sec.get("startup_timeout") or CONFIG["media"].get("startup_timeout", 300))
+            if not await wait_media_online(tmo, media_b_base()):
+                log.warning("lane B: health timeout; job %s back to lane A", jid)
+                await systemctl("stop", str(sec["service"]))
+                return
+        if _lane_b_ws_task is None:
+            _lane_b_ws_task = asyncio.create_task(comfy_progress_listener(media_b_base()))
+        ok = await run_media_job(job, lane_base=media_b_base())
+        if ok:
+            log.info("lane B job %s done", jid)
+        else:
+            _state["media_consec_failures"] = int(_state.get("media_consec_failures", 0)) + 1
+            _emit("job", f"lane-B job {jid} failed", severity="warning",
+                  data={"job_id": jid})
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never kill the worker loop
+        log.warning("lane B tracking died for %s: %r", jid, exc)
+        if (get_job(jid) or {}).get("status") == "running":
+            update_job(jid, status="failed", error=f"lane-B tracking lost: {exc!r}"[:300])
+    finally:
+        _lane_b.clear()
+        _lane_b_task = None
+
+
 async def drain_media_queue() -> None:
     """Run queued media jobs, then idle handling. Caller holds _lock, state MEDIA_*."""
-    queue = queued_jobs()
+    global _lane_b_task
+    queue = [q for q in queued_jobs() if q["job_id"] != _lane_b.get("job_id")]
     if queue:
         job = queue[0]
+        # Lane B: con una seconda coda e una seconda GPU il job #2 gira in
+        # parallelo sulla secondaria (propria istanza ComfyUI, altra GPU).
+        if media_b_enabled() and len(queue) > 1 and _lane_b_task is None:
+            nxt = queue[1]
+            _lane_b["job_id"] = nxt["job_id"]
+            _lane_b_task = asyncio.create_task(run_lane_b(nxt))
         _state["current_job"] = job["job_id"]
         _state["active_preset"] = job.get("preset", "")
         _state["active_media_model"] = job.get("model", "") or job.get("backend", "")
@@ -3403,8 +3631,14 @@ async def drain_media_queue() -> None:
         # se non c'e altro in coda, ricaricalo SUBITO invece di aspettare
         # l'idle-timeout (ogni secondo con Tabby giu rischia 503 al finalize).
         # Manual MEDIA resta su (l'utente gestisce le GPU da se).
-        if not queued_jobs() and _state["desired_mode"] in ("AUTO", "LLM"):
+        remaining = [q for q in queued_jobs() if q["job_id"] != _lane_b.get("job_id")]
+        if not remaining and not _lane_b.get("job_id") and _state["desired_mode"] in ("AUTO", "LLM"):
             await restore_llm_with_retries("media-job-done")
+        return
+    if _lane_b.get("job_id"):
+        # Lane B ancora in render: le GPU sono occupate, non andare in idle.
+        _state["media_idle_since"] = 0.0
+        set_state("MEDIA_BUSY", str(_lane_b["job_id"]))
         return
     if _state["desired_mode"] != "AUTO":
         return  # manual MEDIA stays put until the user switches
@@ -3703,6 +3937,15 @@ def require_laya(request: Request) -> None:
         raise HTTPException(401, "invalid manager api key")
 
 
+def require_jarvis(request: Request) -> None:
+    """Jarvis switch key: the Hub gateway, not the full manager key."""
+    expected = _credential_file("jarvis.key") or os.environ.get("HERMES_JARVIS_KEY", "")
+    if not expected:
+        raise HTTPException(500, "jarvis key non configurata")
+    if not _bearer_matches(request, [expected]):
+        raise HTTPException(401, "invalid jarvis key")
+
+
 def require_key(request: Request) -> None:
     """Ruolo app (o controllo): letture, submit, coda, display, characters."""
     expected = _app_keys()
@@ -3777,6 +4020,20 @@ async def status(_: None = Depends(require_key)) -> dict:
         Path("/opt/hermes/models/minimax-h3/minimax_h3_video_vae_fp16.safetensors"),
     ]
     h3_ready = all(p.is_file() for p in h3_files)
+    wan_files = [
+        Path(WORKFLOWS_DIR) / "wan" / "wan22-i2v.json",
+        Path(WORKFLOWS_DIR) / "wan" / "wan22-t2v.json",
+        Path(WORKFLOWS_DIR) / "wan" / "wan22-i2v-nsfw.json",
+        Path(WORKFLOWS_DIR) / "wan" / "wan22-i2v-fast.json",
+        Path("/opt/hermes/models/wan2.2/diffusion_models/Wan2.2-I2V-A14B-HighNoise-Q4_K_S.gguf"),
+        Path("/opt/hermes/models/wan2.2/diffusion_models/Wan2.2-I2V-A14B-LowNoise-Q5_K_M.gguf"),
+        Path("/opt/hermes/models/wan2.2/diffusion_models/Wan2.2-T2V-A14B-HighNoise-Q4_K_S.gguf"),
+        Path("/opt/hermes/models/wan2.2/diffusion_models/Wan2.2-T2V-A14B-LowNoise-Q5_K_M.gguf"),
+        Path("/opt/hermes/models/wan2.2/text_encoders/umt5-xxl-encoder-Q6_K.gguf"),
+        Path("/opt/hermes/models/wan2.2/text_encoders/nsfw_wan_umt5-xxl_fp8_scaled.safetensors"),
+        Path("/opt/hermes/models/wan2.2/vae/wan_2.1_vae.safetensors"),
+    ]
+    wan_ready = all(p.is_file() for p in wan_files)
     desired = _state["desired_mode"]
     state = _state["current_state"]
     if state == "ERROR":
@@ -3834,6 +4091,8 @@ async def status(_: None = Depends(require_key)) -> dict:
         "qwen_image_ready": all(p.is_file() for p in qwen_files),
         "h3_installed": h3_ready,
         "h3_ready": h3_ready,
+        "wan_installed": wan_ready,
+        "wan_ready": wan_ready,
         "h3_license_state": str(CONFIG.get("h3", {}).get("license_state", "DISABLED_LICENSE_GATE")),
         "character_training": (
             _character_store.active_training_jobs() if _character_store is not None else []
@@ -3886,6 +4145,83 @@ async def mode_llm(request: Request, _: None = Depends(require_laya)) -> dict:
     _require_user_control(request)
     _log_mode_request(request, "LLM")
     return _set_desired("LLM")
+
+
+def _backend_service(name: str) -> str:
+    backends = (CONFIG.get("llm") or {}).get("backends") or {}
+    return str((backends.get(name) or {}).get("service") or "")
+
+
+async def _restore_backend(name: str) -> None:
+    """Best effort: bring the previous backend back after a failed switch."""
+    try:
+        apply_backend(name)
+        service = _backend_service(name)
+        if service:
+            await systemctl("start", service)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("llm switch: restore %s failed: %r", name, exc)
+
+
+async def do_llm_switch(target: str) -> dict:
+    backends = (CONFIG.get("llm") or {}).get("backends") or {}
+    if target not in backends:
+        raise HTTPException(400, f"Unknown LLM backend {target!r}; choose {sorted(backends)}")
+    current = llm_backend_name()
+    if target == current:
+        return {"ok": True, "backend": current, "unchanged": True,
+                "base_url": CONFIG["llm"].get("base_url"),
+                "model": CONFIG["llm"].get("health_model")}
+    log.info("llm switch %s -> %s", current, target)
+    if not await unload_llm():
+        log.warning("llm switch: unload of %s failed", current)
+    if target == "tabby":
+        if not await systemctl("start", "hermes-tabby.service") or not await load_tabby_model():
+            await _restore_backend(current)
+            raise HTTPException(503, "Tabby start/load failed")
+    else:
+        target_service = _backend_service(target) or str(CONFIG["llm"].get("service") or "hermes-strata.service")
+        if not await systemctl("start", target_service):
+            await _restore_backend(current)
+            raise HTTPException(503, f"{target} start failed")
+    info = apply_backend(target)
+    if not await wait_llm_online(int(CONFIG["llm"].get("startup_timeout", 420))):
+        await _restore_backend(current)
+        raise HTTPException(503, f"{target} did not come online")
+    if not await llm_test_request():
+        await _restore_backend(current)
+        raise HTTPException(503, f"{target} health check failed")
+    set_state("LLM_READY")
+    _emit("llm", f"switch to {target}", data=info)
+    return {"ok": True, **info}
+
+
+@app.post("/llm/switch")
+async def llm_switch(request: Request, _: None = Depends(require_laya)) -> dict:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    target = str((body or {}).get("backend") or "").strip().lower()
+    return await do_llm_switch(target)
+
+
+@app.post("/jarvis/on")
+async def jarvis_on(_: None = Depends(require_jarvis)) -> dict:
+    """Jarvis mode: main model out, Qwen4 in, voice services up."""
+    CONFIG.setdefault("voice", {})["enabled"] = True
+    info = await do_llm_switch("qwen4")
+    await ensure_voice_up(force_warm=True)
+    return {"ok": True, **info, "voice": "up"}
+
+
+@app.post("/jarvis/off")
+async def jarvis_off(_: None = Depends(require_jarvis)) -> dict:
+    """Leave Jarvis: voice off, Flash Next back."""
+    CONFIG.setdefault("voice", {})["enabled"] = False
+    await stop_voice()
+    info = await do_llm_switch("flash")
+    return {"ok": True, **info, "voice": "down"}
 
 
 @app.post("/mode/media")
@@ -4504,6 +4840,8 @@ async def resubmit_job_api(job_id: str, body: dict | None = None, _: None = Depe
 # Auth manager key; i byte passano dal proxy /v1/media live del gateway.
 
 _BROWSE_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_BROWSE_VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".mkv", ".m4v", ".avi", ".wmv", ".flv", ".ts"})
+_BROWSE_MEDIA_EXTENSIONS = _BROWSE_IMAGE_EXTENSIONS | _BROWSE_VIDEO_EXTENSIONS
 
 
 def _browse_home() -> "Path | None":
@@ -4585,6 +4923,7 @@ def _browse_scan(current: "Path", roots: list) -> tuple:
     (il proxy gateway ri-verifica a serve-time: doppia cintura)."""
     folders: list = []
     items: list = []
+    home = _browse_home()
     try:
         resolved_current = current.resolve()
         entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
@@ -4605,7 +4944,7 @@ def _browse_scan(current: "Path", roots: list) -> tuple:
                 if target.is_dir():
                     folders.append({"name": name, "path": str(target)})
                     continue
-                if not target.is_file() or target.suffix.lower() not in _BROWSE_IMAGE_EXTENSIONS:
+                if not target.is_file() or target.suffix.lower() not in _BROWSE_MEDIA_EXTENSIONS:
                     continue
                 try:
                     rel = target.relative_to(resolved_current).as_posix()
@@ -4617,7 +4956,7 @@ def _browse_scan(current: "Path", roots: list) -> tuple:
             if entry.is_dir():
                 folders.append({"name": name, "path": str(entry.resolve())})
                 continue
-            if not entry.is_file() or entry.suffix.lower() not in _BROWSE_IMAGE_EXTENSIONS:
+            if not entry.is_file() or entry.suffix.lower() not in _BROWSE_MEDIA_EXTENSIONS:
                 continue
             items.append((entry, entry, entry.stat(), entry.name))
         except Exception:
@@ -4648,6 +4987,24 @@ def _browse_mime(filename: str) -> str:
         return "image/bmp"
     if lower.endswith(".webp"):
         return "image/webp"
+    if lower.endswith(".mp4"):
+        return "video/mp4"
+    if lower.endswith(".webm"):
+        return "video/webm"
+    if lower.endswith(".mov"):
+        return "video/quicktime"
+    if lower.endswith(".mkv"):
+        return "video/x-matroska"
+    if lower.endswith(".m4v"):
+        return "video/x-m4v"
+    if lower.endswith(".avi"):
+        return "video/x-msvideo"
+    if lower.endswith(".wmv"):
+        return "video/x-ms-wmv"
+    if lower.endswith(".flv"):
+        return "video/x-flv"
+    if lower.endswith(".ts"):
+        return "video/mp2t"
     return "image/jpeg"
 
 
@@ -4794,54 +5151,20 @@ async def _reap_dead_character_jobs() -> None:
         try:
             pid = int(job.get("pid", 0) or 0)
             updated = float(job.get("updated_at", 0) or 0)
-            stale = now - updated >= 900
             if pid > 0:
                 try:
                     os.kill(pid, 0)
-                    if not stale:
-                        continue  # vivo e fresco: non toccare
-                    # Vivo ma senza heartbeat da 15+ min: inchiodato o pid
-                    # riciclato da un estraneo. Uccidi solo con cmdline
-                    # provata, mai alla cieca.
-                    pgid = _character_worker_pgid(pid)
-                    if pgid is None:
-                        # Estraneo o non verificabile: il job e comunque morto
-                        # (niente heartbeat), marca senza kill e sblocca il suo
-                        # lock. Mai toccare processi altrui ne tabby.
-                        jid = str(job.get("id", ""))
-                        cid = str(job.get("character_id", ""))
-                        log.error("character job %s: pid riusato da processo estraneo, marco failed senza kill",
-                                  jid, job.get("kind"))
-                        await asyncio.to_thread(
-                            _character_store.update_job, jid, status="failed",
-                            progress=float(job.get("progress", 0.0) or 0.0),
-                            detail="worker morto (pid riciclato)", error="pid riusato, mai killato")
-                        if cid:
-                            await asyncio.to_thread(_character_store.set_status, cid, "interrupted")
-                        try:
-                            from character_id.training import clear_own_lock as _clo
-
-                            _clo(str((CONFIG.get("character_id", {}) or {}).get("root")
-                                     or "/opt/hermes/character-id"), jid)
-                        except Exception:
-                            pass
-                        continue
-                    try:
-                        from character_id.training import terminate_tree as _tt
-
-                        _tt(pgid)
-                    except Exception:
-                        pass
+                    continue  # vivo: non toccare
                 except (OSError, ValueError):
                     pass
-            if not stale:
+            if now - updated < 900:
                 continue  # giovane o appena pingato: non toccare
             jid = str(job.get("id", ""))
             cid = str(job.get("character_id", ""))
             log.error("character job orfano %s (%s): worker morto da oltre 15 min, marco failed",
                       jid, job.get("kind"))
             await asyncio.to_thread(
-                _character_store.update_job, jid, status="failed", progress=float(job.get("progress", 0.0) or 0.0),
+                _character_store.update_job, jid, status="failed", progress=1.0,
                 detail="worker morto (reaper)", error="nessun heartbeat da 15 min")
             if cid:
                 await asyncio.to_thread(_character_store.set_status, cid, "interrupted")
@@ -4858,76 +5181,6 @@ async def _reap_dead_character_jobs() -> None:
             await systemctl("start", "hermes-tabby.service")
         except Exception as exc:  # noqa: BLE001 - un job non ferma il reaper
             log.warning("reaper character fallito su un job: %s", exc)
-    # Analyze morti: il reaper guardava solo train/evaluate/benchmark e un
-    # analyze crashato incastrava il personaggio in "analyzing" per sempre
-    # (anche /train va in 409). Stessa regola sicura: pid morto + silenzio
-    # oltre 15 min (l'analyze ha heartbeat come gli altri worker).
-    try:
-        characters = await asyncio.to_thread(_character_store.list_characters)
-    except Exception:
-        characters = []
-    for character in characters or []:
-        try:
-            cid = str((character or {}).get("id", ""))
-            if not cid:
-                continue
-            job = await asyncio.to_thread(_character_store.active_job, cid)
-            if not job or job.get("kind") != "analyze":
-                continue
-            pid = int(job.get("pid", 0) or 0)
-            updated = float(job.get("updated_at", 0) or 0)
-            stale = now - updated >= 900
-            if pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    if not stale:
-                        continue  # vivo e fresco: non toccare
-                    # Come sopra: solo con cmdline provata si uccide.
-                    _apgid = _character_worker_pgid(pid)
-                    if _apgid is None:
-                        jid = str(job.get("id", ""))
-                        log.error("character analyze orfano %s: pid riusato, marco failed senza kill", jid)
-                        await asyncio.to_thread(
-                            _character_store.update_job, jid, status="failed",
-                            progress=float(job.get("progress", 0.0) or 0.0),
-                            detail="worker morto (pid riciclato)", error="pid riusato, mai killato")
-                        try:
-                            current = await asyncio.to_thread(_character_store.get_character, cid)
-                            if (current or {}).get("status") == "analyzing":
-                                await asyncio.to_thread(_character_store.set_status, cid, "draft")
-                        except Exception:
-                            pass
-                        try:
-                            from character_id.training import clear_own_lock as _clo2
-
-                            _clo2(str((CONFIG.get("character_id", {}) or {}).get("root")
-                                      or "/opt/hermes/character-id"), jid)
-                        except Exception:
-                            pass
-                        continue
-                    try:
-                        from character_id.training import terminate_tree as _tt2
-
-                        _tt2(_apgid)
-                    except Exception:
-                        pass
-                except (OSError, ValueError):
-                    pass
-            if not stale:
-                continue  # giovane o appena pingato: non toccare
-            jid = str(job.get("id", ""))
-            log.error("character analyze orfano %s: worker morto da oltre 15 min, marco failed", jid)
-            await asyncio.to_thread(
-                _character_store.update_job, jid, status="failed", progress=float(job.get("progress", 0.0) or 0.0),
-                detail="worker morto (reaper)", error="nessun heartbeat da 15 min")
-            try:
-                current = await asyncio.to_thread(_character_store.get_character, cid)
-                if (current or {}).get("status") == "analyzing":
-                    await asyncio.to_thread(_character_store.set_status, cid, "draft")
-            except Exception:
-                pass
-        except Exception as exc:  # noqa: BLE001 - un job non ferma il reaper
-            log.warning("reaper character fallito su analyze: %s", exc)
 
 
 def _character_wallclock_limit_s() -> float:
@@ -4954,72 +5207,11 @@ def _training_over_wallclock(created_at: object, now_s: float, max_hours: float 
     return age > limit
 
 
-def _character_worker_pgid(pid: int) -> int | None:
-    """pgid se il pid e un worker character vivo e verificato, None altrimenti.
-
-    Anti pid-recycling: la cmdline deve appartenere davvero a un worker
-    character-id (mai uccidere alla cieca un pid riusato). Mai solleva.
-    """
-    if pid <= 1:
-        return None
-    try:
-        from character_id.validation import is_character_worker_cmdline
-    except Exception:
-        return None
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            cmdline = handle.read().decode("utf-8", "ignore").replace("\x00", " ")
-    except OSError:
-        return None
-    if not is_character_worker_cmdline(cmdline):
-        return None
-    try:
-        pgid = os.getpgid(pid)
-    except (OSError, ValueError):
-        return None
-    return pgid if pgid > 1 else None
-
-
-def _terminate_character_job_tree(job: dict) -> bool:
-    """Termina l'albero worker di un job character (mai alla cieca).
-
-    Solo se il pid e davvero un worker character-id (cmdline verificata):
-    anti pid-recycling. Ritorna True se spento o gia morto. Mai solleva.
-    """
-    try:
-        from character_id.training import terminate_tree
-    except Exception:
-        return False
-    try:
-        pid = int((job or {}).get("pid", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    if pid <= 1:
-        return False
-    # Gia morto (ma non verificabile come "morto" vs "non-POSIX"): se la
-    # cmdline non si legge per assenza processo, niente da spegnere.
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb"):
-            pass
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    pgid = _character_worker_pgid(pid)
-    if pgid is None:
-        return False
-    try:
-        return bool(terminate_tree(pgid))
-    except Exception:
-        return False
-
-
 def _enforce_training_wallclock() -> None:
     """Cancella i training oltre il wall-clock e libera le GPU (mai solleva).
 
     Chiamata dal worker e prima di creare job: un training oltre il limite
-    viene terminato (albero worker, non solo riga DB: prima restava vivo e
-    contendeva la GPU con LLM e nuovi training -> OOM) e marcato cancelled.
+    viene cancellato con log onesto, mai lasciato occupare le GPU in eterno.
     """
     if _character_store is None:
         return
@@ -5043,27 +5235,12 @@ def _enforce_training_wallclock() -> None:
         if not jid:
             continue
         log.warning("character job %s superato wall-clock (%.1fh), cancel", jid, age / 3600.0)
-        # Prima l'albero worker (killpg verificato), poi la riga DB: senza
-        # kill il musubi restava vivo e contendeva la GPU. Mai solleva.
-        try:
-            killed = _terminate_character_job_tree(job or {})
-            log.warning("character job %s wall-clock kill albero: %s", jid, "ok" if killed else "niente da spegnere")
-        except Exception as exc:  # noqa: BLE001 - il cancel DB procede comunque
-            log.warning("wall-clock kill fallito su %s: %s", jid, exc)
         try:
             _character_store.update_job(jid, status="cancelled", progress=1.0,
                                         detail="superato wall-clock, cancel",
                                         error="wall-clock superato")
         except Exception as exc:  # noqa: BLE001 - un job non ferma l'enforcement
             log.warning("wall-clock cancel fallito su %s: %s", jid, exc)
-        # Rilascia il lock solo se era di questo job (mai d'altri).
-        try:
-            from character_id.training import clear_own_lock as _hc_clear_own
-
-            _hc_clear_own(str((CONFIG.get("character_id", {}) or {}).get("root")
-                              or "/opt/hermes/character-id"), jid)
-        except Exception:  # noqa: BLE001 - best effort, il prossimo claim ruba lo stale
-            pass
 
 
 def _character_training_hold() -> bool:
