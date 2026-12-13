@@ -44,6 +44,12 @@ def runtime_namespace(patched: str):
         "uuid": uuid,
         "redact_sensitive_text": lambda value: value,
         "web": types.SimpleNamespace(json_response=lambda payload, status=200: (status, payload)),
+        # Nel gateway reale questi helper vivono nel blocco hardening, fuori da
+        # JARVIS_RUNTIME: qui vanno emulati nello stato neutro (nessuna
+        # registrazione voiceprint in corso), perche' il blocco le chiama.
+        "_voiceprint_begin_enrollment": lambda samples=3: None,
+        "_voiceprint_delete": lambda: None,
+        "_voiceprint_take_just_enrolled": lambda: False,
     }
     exec(compile(patched[begin:end], "<jarvis-runtime>", "exec"), namespace)
     return namespace

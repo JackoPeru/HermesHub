@@ -2933,7 +2933,7 @@ class GatewayScriptTests(unittest.TestCase):
         self.assertIn("field.read_chunk", hardened)
         self.assertIn('field.name == "beam_size"', hardened)
         self.assertIn("_hermes_hub_transcribe_file, tmp_path, beam_size", hardened)
-        self.assertIn("HERMES_HUB_STREAMING_TTS_V1", hardened)
+        self.assertIn("HERMES_HUB_STREAMING_TTS_V2", hardened)
         self.assertIn("application/vnd.hermes.framed-wav", hardened)
         self.assertIn('len(first_audio).to_bytes(4, "big")', hardened)
         self.assertIn('await response.write((0).to_bytes(4, "big"))', hardened)
@@ -3239,7 +3239,7 @@ class GatewayScriptTests(unittest.TestCase):
 
     def test_streaming_tts_uses_framed_wav_segments_with_plain_wav_fallback(self):
         patched, _ = self.patcher._patch_text(UPSTREAM_GATEWAY_FIXTURE.read_text(encoding="utf-8"))
-        self.assertIn("# HERMES_HUB_STREAMING_TTS_V1", patched)
+        self.assertIn("# HERMES_HUB_STREAMING_TTS_V2", patched)
         handler_start = patched.index("async def _handle_audio_speech")
         handler_block = patched[
             handler_start:patched.index("def _hermes_hub_preload_kokoro", handler_start)
