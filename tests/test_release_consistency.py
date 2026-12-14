@@ -667,6 +667,12 @@ class ReleaseConsistencyTests(unittest.TestCase):
     def test_release_notes_assets_exist_as_build_files(self) -> None:
         # Ogni asset citato in release_notes.txt per la versione corrente
         # deve esistere come file di build in artifacts/ o release-assets/.
+        # Check valido solo dove i file di build vengono prodotti (build
+        # locale/CI con artefatti): in un checkout pulito non esistono.
+        build_dirs = [d for d in (ROOT / "artifacts", ROOT / "release-assets")
+                      if d.is_dir()]
+        if not build_dirs:
+            self.skipTest("nessuna cartella di build in questo checkout")
         notes = read("release_notes.txt")
         expected_assets = {
             f"HermesHub-{EXPECTED_VERSION}-android.apk",

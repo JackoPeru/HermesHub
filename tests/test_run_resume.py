@@ -607,7 +607,12 @@ class PatchEmbeddingTests(unittest.TestCase):
 
     def test_runs_patch_injects_hooks_and_compiles(self):
         patched, changes = self.patcher._patch_runs_resume(RUNS_FIXTURE)
-        self.assertEqual(len(changes), 5)
+        self.assertEqual(len(changes), 7)
+        self.assertIn("runs resume event hook", changes)
+        self.assertIn("runs sources-note hook", changes)
+        self.assertIn("runs resume track hook", changes)
+        self.assertIn("runs resume finish hook", changes)
+        self.assertIn("runs sources-attach hook", changes)
         self.assertIn("runs resume user-stop hook", changes)
         self.assertIn("runs resume shutdown-mark hook", changes)
         self.assertIn("_hermes_hub_rr_event(run_id, event_type, tool_name, preview, args, kwargs)", patched)

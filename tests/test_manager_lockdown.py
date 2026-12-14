@@ -38,9 +38,9 @@ class ManagerRolesTests(unittest.TestCase):
         src = text(MANAGER)
         for fn in ("mode_llm", "mode_media", "mode_auto", "mode_direct",
                    "mode_gaming", "force_mode", "system_reboot",
-                   "supervisor_ask"):
+                   "supervisor_ask", "llm_switch"):
             self.assertIn(f"async def {fn}", src)
-        self.assertEqual(8, src.count("Depends(require_laya)"))
+        self.assertEqual(9, src.count("Depends(require_laya)"))
 
     def test_reads_and_queue_stay_app_role(self) -> None:
         src = text(MANAGER)

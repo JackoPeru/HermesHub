@@ -11,6 +11,8 @@ REPO = Path(__file__).resolve().parent.parent
 
 _PURE_NAMES = {
     "_BROWSE_IMAGE_EXTENSIONS",
+    "_BROWSE_VIDEO_EXTENSIONS",
+    "_BROWSE_MEDIA_EXTENSIONS",
     "_browse_home",
     "_browse_expand",
     "_browse_roots",
@@ -149,7 +151,8 @@ class TestBrowseScan(unittest.TestCase):
             # Dotfile inclusi (navigazione libera, anche nascosti).
             folders, items = self.scan(root.resolve(), [root.resolve()])
             self.assertEqual(["setA", "setB"], [f["name"] for f in folders])
-            self.assertEqual([".hidden.jpg", "two.PNG"], [i["filename"] for i in items])
+            # Browse = media (immagini + video): clip.mp4 e un file sfogliabile.
+            self.assertEqual([".hidden.jpg", "clip.mp4", "two.PNG"], [i["filename"] for i in items])
             self.assertTrue(all(i["root"] == str(root.resolve()) for i in items))
             sub_folders, sub_items = self.scan((root / "setA").resolve(), [root.resolve()])
             self.assertEqual([], sub_folders)

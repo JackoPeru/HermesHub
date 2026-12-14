@@ -1530,7 +1530,7 @@ def _is_stray_runtime_cmd(cmd: str) -> bool:
     """
     if not cmd:
         return False
-    low = cmd.lower().strip()
+    low = cmd.lower().strip().replace("\\", "/")
     if not low:
         return False
     parts = low.split()
@@ -4946,10 +4946,9 @@ def _browse_scan(current: "Path", roots: list) -> tuple:
                     continue
                 if not target.is_file() or target.suffix.lower() not in _BROWSE_MEDIA_EXTENSIONS:
                     continue
-                try:
-                    rel = target.relative_to(resolved_current).as_posix()
-                except ValueError:
-                    continue
+                # Navigazione libera: il link resta con il suo nome; sara' il
+                # proxy gateway a ri-verificare il target a serve-time.
+                rel = name
                 stat = target.stat()
                 items.append((entry, target, stat, rel))
                 continue
@@ -5207,6 +5206,66 @@ def _training_over_wallclock(created_at: object, now_s: float, max_hours: float 
     return age > limit
 
 
+def _character_worker_pgid(pid: int) -> int | None:
+    """pgid se il pid e un worker character vivo e verificato, None altrimenti.
+
+    Anti pid-recycling: la cmdline deve appartenere davvero a un worker
+    character-id (mai uccidere alla cieca un pid riusato). Mai solleva.
+    """
+    if pid <= 1:
+        return None
+    try:
+        from character_id.validation import is_character_worker_cmdline
+    except Exception:
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            cmdline = handle.read().decode("utf-8", "ignore").replace("\x00", " ")
+    except OSError:
+        return None
+    if not is_character_worker_cmdline(cmdline):
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except (OSError, ValueError):
+        return None
+    return pgid if pgid > 1 else None
+
+
+def _terminate_character_job_tree(job: dict) -> bool:
+    """Termina l'albero worker di un job character (mai alla cieca).
+
+    Solo se il pid e davvero un worker character-id (cmdline verificata):
+    anti pid-recycling. Ritorna True se spento o gia morto. Mai solleva.
+    """
+    try:
+        from character_id.training import terminate_tree
+    except Exception:
+        return False
+    try:
+        pid = int((job or {}).get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    # Gia morto (ma non verificabile come "morto" vs "non-POSIX"): se la
+    # cmdline non si legge per assenza processo, niente da spegnere.
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb"):
+            pass
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    pgid = _character_worker_pgid(pid)
+    if pgid is None:
+        return False
+    try:
+        return bool(terminate_tree(pgid))
+    except Exception:
+        return False
+
+
 def _enforce_training_wallclock() -> None:
     """Cancella i training oltre il wall-clock e libera le GPU (mai solleva).
 
@@ -5241,6 +5300,13 @@ def _enforce_training_wallclock() -> None:
                                         error="wall-clock superato")
         except Exception as exc:  # noqa: BLE001 - un job non ferma l'enforcement
             log.warning("wall-clock cancel fallito su %s: %s", jid, exc)
+        # Il worker puo essere appeso su Comfy: marcare cancelled non libera
+        # la GPU. Albero spento con verifica cmdline (anti pid-recycling).
+        try:
+            if _terminate_character_job_tree(job or {}):
+                log.info("character job %s: albero worker spento (wall-clock)", jid)
+        except Exception:  # noqa: BLE001 - un kill non ferma l'enforcement
+            log.warning("wall-clock tree-kill fallito su %s", jid)
 
 
 def _character_training_hold() -> bool:
