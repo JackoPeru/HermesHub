@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.6.343"
-EXPECTED_ANDROID_VERSION_CODE = 347
+EXPECTED_VERSION = "0.6.360"
+EXPECTED_ANDROID_VERSION_CODE = 360
 
 
 def read(relative_path: str) -> str:
@@ -672,6 +672,12 @@ class ReleaseConsistencyTests(unittest.TestCase):
         self.assertIn("modelStatusJob?.cancelAndJoin()", controller)
         self.assertIn('"Caricamento modello"', screen)
         self.assertIn('state.modelElapsedS', screen)
+        # Microfono Bluetooth muto (HFP degli occhiali che non emette audio):
+        # la registrazione deve ripiegare sul microfono del telefono nello
+        # stesso tentativo, non restare bloccata su un input morto.
+        mic = read("src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/VoiceModeScreen.kt")
+        self.assertIn("private fun bluetoothCaptureInput(", mic)
+        self.assertIn("recordVoiceUtterance(context, minimumBuffer, null, sensitivity)", mic)
 
     def test_android_version_code_never_decreases_in_git_history(self) -> None:
         # Play-Store monotonicita: nessun versionCode mai committato puo

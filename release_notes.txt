@@ -1,11 +1,9 @@
-Hermes Hub 0.6.343 (Jarvis: camera e microfono dagli occhiali)
+Hermes Hub 0.6.360 (Jarvis: stato del modello visibile + microfono di riserva)
 
-- Meta Wearables DAT aggiornato da 0.8.0 a 1.1.0.
-- Jarvis usa insieme camera e microfono degli occhiali: il PCM arriva dallo stream DAT a 16 kHz mono, senza HFP durante la visione.
-- La voce di Jarvis (VAD e trascrizione) legge il PCM degli occhiali invece del microfono del telefono.
-- Setup Meta: nuovo pulsante "Consenti microfono occhiali"; servono sia il permesso fotocamera sia quello microfono.
-- Wake word: HFP resta solo con Jarvis chiuso e viene spento prima di aprire la camera.
-- Manager: VRAM attribuita a hermes-strata e rispetto di voice.enabled=false.
-- Nota: l'audio in-stream DAT e' ancora dev-beta, richiede l'approvazione Audio Streaming/Speech nel Developer Center e non e' stato provato su occhiali reali in questa release.
+- Jarvis ora mostra lo stato reale del modello: fase (caricamento/pronto/errore), backend attivo (Qwen4 o modello precedente), secondi trascorsi e motivo dell'errore. L'attesa cieca "attendere" non esiste piu'.
+- Gli eventi gateway model.loading / model.ready / model.failed alimentano la schermata; fallback: polling della sessione ogni 4 secondi finche' il modello non e' pronto o fallisce.
+- Manager: prima di dichiarare un backend "gia' attivo" viene verificata la vitalita' reale dell'engine; un engine in crash-loop viene riavviato invece di restare dichiarato pronto.
+- Microfono: se l'input Bluetooth (HFP degli occhiali) e' muto o non inizializzabile, la registrazione ripiega subito sul microfono del telefono nello stesso tentativo, senza bloccare la conversazione.
+- Patcher gateway: i blocchi Jarvis si riapplicano davvero (marker portato a V2); rehub-patch.sh eseguibile.
 
-Asset: HermesHub-0.6.343-android.apk (Android, versionCode 347), NemoclawChat.Windows_0.6.343.0_x64.msix (x64) e HermesHub-0.6.343-linux-gateway.tar.gz (gateway server), ognuno con il sidecar .sha256 nella release.
+Asset: HermesHub-0.6.360-android.apk (Android, versionCode 360), NemoclawChat.Windows_0.6.360.0_x64.msix (x64) e HermesHub-0.6.360-linux-gateway.tar.gz (gateway server), ognuno con il sidecar .sha256 nella release.

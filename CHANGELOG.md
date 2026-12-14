@@ -2,6 +2,14 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.360 - 2026-12-14
+
+- Jarvis (app): riga "Caricamento modello" con fase reale (loading/releasing/ready/error), backend attivo, secondi trascorsi e messaggio d'errore; niente piu' attesa cieca.
+- Gateway: `model_status` nella sessione Jarvis + eventi SSE `model.loading` / `model.ready` / `model.failed`; fallback con polling della sessione (4 s) nell'app.
+- Manager: `do_llm_switch` non dichiara "gia' attivo" un backend la cui vitalita' non passa il probe; engine in crash-loop riavviato.
+- Voce/Jarvis: se l'input microfono Bluetooth (HFP occhiali) e' muto o non inizializzabile, la registrazione ripiega sul microfono del telefono nello stesso tentativo.
+- Patcher gateway: marker modalita' Jarvis portato a V2 (senza bump i blocchi Jarvis gia' presenti non venivano mai riapplicati); `scripts/rehub-patch.sh` reso eseguibile.
+
 ## 0.6.343 - 2026-12-05
 
 - Android: Meta Wearables DAT aggiornato da 0.8.0 a 1.1.0.

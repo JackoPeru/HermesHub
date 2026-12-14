@@ -829,11 +829,33 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
         AudioFormat.ENCODING_PCM_16BIT
     )
     check(minimumBuffer > 0) { "Microfono non disponibile." }
+    val bluetoothInput = bluetoothCaptureInput(context)
+    if (bluetoothInput != null) {
+        try {
+            return@withContext recordVoiceUtterance(context, minimumBuffer, bluetoothInput, sensitivity)
+        } catch (silent: IllegalStateException) {
+            if (silent.message != "Il microfono non sta inviando audio." &&
+                silent.message != "Microfono non disponibile."
+            ) {
+                throw silent
+            }
+            // Microfono Bluetooth muto (l'HFP degli occhiali a volte non emette
+            // audio sul link di comunicazione): stesso tentativo, ma dal
+            // microfono del telefono, invece di restare bloccati su un input
+            // morto.
+        }
+    }
+    return@withContext recordVoiceUtterance(context, minimumBuffer, null, sensitivity)
+}
+
+/** Input del Bluetooth attualmente dispositivo di comunicazione (occhiali,
+ *  cuffie); null quando l'audio non e' instradato su Bluetooth. */
+private fun bluetoothCaptureInput(context: Context): AudioDeviceInfo? {
     // Se l'audio e' instradato su Bluetooth (occhiali, cuffie), registra da li':
     // un AudioRecord con sorgente MIC ignora la device di comunicazione scelta.
     val audioManager = context.getSystemService(AudioManager::class.java)
     val communication = if (Build.VERSION.SDK_INT >= 31) audioManager.communicationDevice else null
-    val bluetoothInput = if (communication != null &&
+    return if (communication != null &&
         (communication.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
             communication.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
     ) {
@@ -843,9 +865,17 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
     } else {
         null
     }
+}
+
+private suspend fun recordVoiceUtterance(
+    context: Context,
+    minimumBuffer: Int,
+    inputDevice: AudioDeviceInfo?,
+    sensitivity: Float
+): File? {
     val recorder = AudioRecord.Builder()
         .setAudioSource(
-            if (bluetoothInput != null) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            if (inputDevice != null) MediaRecorder.AudioSource.VOICE_COMMUNICATION
             else MediaRecorder.AudioSource.MIC
         )
         .setAudioFormat(
@@ -857,7 +887,7 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
         )
         .setBufferSizeInBytes(max(minimumBuffer, VoiceFrameBytes * 6))
         .build()
-    if (bluetoothInput != null) runCatching { recorder.setPreferredDevice(bluetoothInput) }
+    if (inputDevice != null) runCatching { recorder.setPreferredDevice(inputDevice) }
     val preRoll = ArrayDeque<ByteArray>(VoicePreRollFrames)
     val pcm = ByteArrayOutputStream(VoiceSampleRate * 2 * 8)
     val frame = ByteArray(VoiceFrameBytes)
@@ -922,10 +952,10 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
         recorder.release()
     }
 
-    if (!heardVoice || pcm.size() < VoiceSampleRate / 4) return@withContext null
+    if (!heardVoice || pcm.size() < VoiceSampleRate / 4) return null
     val file = File(context.cacheDir, "voice-call-${System.currentTimeMillis()}.wav")
     writePcmWav(file, pcm.toByteArray(), VoiceSampleRate)
-    file
+    return file
 }
 
 /**
