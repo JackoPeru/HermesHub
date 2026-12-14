@@ -26,6 +26,7 @@ internal enum class JarvisPhase {
 internal data class JarvisCapabilities(
     val enabled: Boolean,
     val vision: Boolean,
+    val audioOnly: Boolean = false,
     val proactiveEvents: Boolean,
     val singleModel: Boolean,
     val fastModelConfigured: Boolean,
@@ -94,6 +95,7 @@ internal data class JarvisUiState(
     val initiativeMode: JarvisInitiativeMode = JarvisInitiativeMode.ASSISTIVE,
     val objective: String? = null,
     val visionActive: Boolean = false,
+    val audioOnly: Boolean = false,
     val deviceStatus: String? = null,
     val audioRoute: String? = null,
     val gatewayStatus: String? = null,

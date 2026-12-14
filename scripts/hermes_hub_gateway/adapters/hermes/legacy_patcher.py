@@ -2871,6 +2871,7 @@ def _hermes_hub_jarvis_capabilities() -> Dict[str, Any]:
     return {
         "enabled": enabled,
         "vision": enabled,
+        "audio_only": enabled,
         "proactive_events": enabled and fast_configured and reasoning_configured,
         "transport": "http+sse",
         "architecture": "reactor-v2-compact",
@@ -3061,6 +3062,7 @@ def _hermes_hub_jarvis_public_session(session: Dict[str, Any]) -> Dict[str, Any]
         "mode": session["mode"],
         "goal": session["goal"],
         "view_paused": session["view_paused"],
+        "audio_only": bool(session.get("audio_only")),
         "speaking": session["speaking"],
         "created_at": session["created_at"],
         "updated_at": session["updated_at"],
@@ -3092,6 +3094,7 @@ def _hermes_hub_jarvis_new_session(body: Dict[str, Any]) -> Dict[str, Any]:
     if mode not in {"questions_only", "assistive", "proactive"}:
         raise ValueError("invalid_mode")
     goal = str(body.get("goal") or "").strip()[:2000]
+    audio_only = bool(body.get("audio_only"))
     ttl = _hermes_hub_jarvis_env_int(
         "HERMES_JARVIS_SESSION_TTL_SECONDS", 3600, 60, 86_400
     )
@@ -3101,7 +3104,8 @@ def _hermes_hub_jarvis_new_session(body: Dict[str, Any]) -> Dict[str, Any]:
         "status": "active",
         "mode": mode,
         "goal": goal,
-        "view_paused": bool(body.get("view_paused", False)),
+        "audio_only": audio_only,
+        "view_paused": bool(body.get("view_paused", False)) or audio_only,
         "speaking": False,
         "created_at": now,
         "updated_at": now,
@@ -3822,7 +3826,7 @@ def _hermes_hub_jarvis_apply_memory_update(
 async def _hermes_hub_jarvis_fast_call(
     adapter: Any,
     session: Dict[str, Any],
-    frame: Dict[str, Any],
+    frame: Optional[Dict[str, Any]],
     question: Optional[str],
 ) -> tuple[Dict[str, Any], Dict[str, float]]:
     runtime = _hermes_hub_jarvis_runtime(adapter)
@@ -3845,7 +3849,7 @@ async def _hermes_hub_jarvis_fast_call(
                 "open_loop": False,
                 "notable_facts": [],
             },
-            "recommended_frame_ids": [frame["id"]],
+            "recommended_frame_ids": [frame["id"]] if frame else [],
         }
         return result, {"total_ms": round((time.perf_counter() - started) * 1000, 2)}
 
@@ -3865,15 +3869,23 @@ async def _hermes_hub_jarvis_fast_call(
         purpose,
         question=question,
         trigger=input_trigger,
-    ) + f"\nFrame id: {frame['id']}. recommended_frame_ids may contain only this id, otherwise []."
-    prompt += (
-        "\nA frame from the glasses is attached. Use it when the question refers to the scene; "
-        "otherwise answer from the question and context. Never say you cannot see while a frame is attached."
     )
-    content = [
-        {"type": "text", "text": prompt},
-        {"type": "image_url", "image_url": {"url": _hermes_hub_jarvis_frame_data_url(frame)}},
-    ]
+    if frame is not None:
+        prompt += f"\nFrame id: {frame['id']}. recommended_frame_ids may contain only this id, otherwise []."
+        prompt += (
+            "\nA frame from the glasses is attached. Use it when the question refers to the scene; "
+            "otherwise answer from the question and context. Never say you cannot see while a frame is attached."
+        )
+    else:
+        prompt += (
+            "\nThis session is audio-only: the glasses camera is off and no frame is attached. "
+            "Never claim to see the scene; answer from the question and the conversation context."
+        )
+    content = [{"type": "text", "text": prompt}]
+    if frame is not None:
+        content.append(
+            {"type": "image_url", "image_url": {"url": _hermes_hub_jarvis_frame_data_url(frame)}}
+        )
     payload = {
         "model": config["model"],
         "messages": [
@@ -4085,9 +4097,13 @@ def _hermes_hub_jarvis_voice_control(
         session["mode"] = "assistive"
         return "Modalità Assistiva attiva."
     if "metti in pausa la vista" in lowered or "pausa la vista" in lowered:
+        if session.get("audio_only"):
+            return "Questa sessione e' solo voce: la telecamera non e' mai accesa."
         session["view_paused"] = True
         return "Vista in pausa."
     if "riprendi la vista" in lowered:
+        if session.get("audio_only"):
+            return "Questa sessione e' solo voce: la telecamera non e' mai accesa."
         session["view_paused"] = False
         return "Vista ripresa."
     if "non interrompermi" in lowered:
@@ -4462,7 +4478,7 @@ async def _hermes_hub_jarvis_direct_turn(
             return {"text": control_reply, "route": "control", "event_id": event["id"]}
 
         frames = _hermes_hub_jarvis_selected_frames(session, frame_ids)
-        if not frames:
+        if not frames and not session.get("audio_only"):
             raise ValueError("frame_required")
         session["transcript"].append({"role": "user", "content": question})
         reasoning_config = _hermes_hub_jarvis_model_config("reasoning")
@@ -4482,7 +4498,7 @@ async def _hermes_hub_jarvis_direct_turn(
             _hermes_hub_jarvis_publish(session, "assistant.thinking", route="compact")
             try:
                 fast, metrics = await _hermes_hub_jarvis_fast_call(
-                    adapter, session, frames[-1], question
+                    adapter, session, frames[-1] if frames else None, question
                 )
                 _hermes_hub_jarvis_apply_memory_update(session, fast.get("memory_update"))
                 if fast.get("reply"):

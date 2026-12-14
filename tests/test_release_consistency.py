@@ -326,7 +326,16 @@ class ReleaseConsistencyTests(unittest.TestCase):
             "src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/jarvis/JarvisSessionController.kt"
         )
         self.assertIn("routeVoiceBluetooth(context, false)", jarvis_controller)
-        self.assertNotIn("routeVoiceBluetooth(context, true)", jarvis_controller)
+        # La rotta Bluetooth e' consentita SOLO nel ramo solo voce: li' la
+        # sessione DAT non viene aperta e gli occhiali fanno da auricolare
+        # HFP (LED telecamera spento). Fuori da quel ramo la rotta resta
+        # forzata sul telefono perche' lo SCO spegnerebbe la sessione DAT.
+        self.assertIn("if (audioOnly) {", jarvis_controller)
+        self.assertIn("routeVoiceBluetooth(context, true)", jarvis_controller)
+        self.assertLess(
+            jarvis_controller.index("if (audioOnly) {"),
+            jarvis_controller.index("routeVoiceBluetooth(context, true)"),
+        )
         self.assertIn("captureVoiceUtteranceFromPcm", jarvis_controller)
         self.assertIn("glassesAudioChannel", jarvis_controller)
         self.assertIn("FRAME_SOURCE_START_TIMEOUT_MILLIS = 60_000L", jarvis_controller)

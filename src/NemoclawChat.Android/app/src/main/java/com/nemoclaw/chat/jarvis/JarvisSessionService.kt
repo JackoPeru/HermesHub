@@ -74,7 +74,9 @@ internal class JarvisSessionService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setColor(Color.rgb(92, 225, 230))
 
-        if (state.visionActive) builder.addAction(action("Pausa vista", ACTION_PAUSE, 1))
+        if (state.audioOnly) {
+            // Solo voce: nessun controllo sulla vista da offrire.
+        } else if (state.visionActive) builder.addAction(action("Pausa vista", ACTION_PAUSE, 1))
         else if (state.active) builder.addAction(action("Riprendi", ACTION_RESUME, 2))
         if (state.active && state.initiativeMode != JarvisInitiativeMode.QUESTIONS_ONLY) {
             builder.addAction(action("Solo domande", ACTION_QUESTIONS_ONLY, 3))
@@ -94,7 +96,11 @@ internal class JarvisSessionService : Service() {
     }
 
     private fun notificationText(state: JarvisUiState): String {
-        val vision = if (state.visionActive) "vista attiva" else "vista sospesa"
+        val vision = when {
+            state.audioOnly -> "solo voce"
+            state.visionActive -> "vista attiva"
+            else -> "vista sospesa"
+        }
         val mode = when (state.initiativeMode) {
             JarvisInitiativeMode.QUESTIONS_ONLY -> "solo domande"
             JarvisInitiativeMode.ASSISTIVE -> "assistivo"

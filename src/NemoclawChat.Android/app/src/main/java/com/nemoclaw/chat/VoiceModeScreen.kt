@@ -565,6 +565,18 @@ internal fun routeVoiceBluetooth(context: Context, enabled: Boolean) {
     }
 }
 
+internal fun hasBluetoothCommunicationDevice(context: Context): Boolean {
+    val audio = context.getSystemService(AudioManager::class.java)
+    if (Build.VERSION.SDK_INT >= 31) {
+        return audio.availableCommunicationDevices.any {
+            it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+        }
+    }
+    @Suppress("DEPRECATION")
+    return audio.isBluetoothScoOn
+}
+
 internal fun startVoiceForegroundService(context: Context, mode: String = "call") {
     val intent = Intent(context, VoiceCallService::class.java).setAction("start").putExtra("mode", mode)
     ContextCompat.startForegroundService(context, intent)

@@ -43,6 +43,7 @@ internal class JarvisGatewayApi(
         return JarvisCapabilities(
             enabled = jarvis.optBoolean("enabled"),
             vision = jarvis.optBoolean("vision"),
+            audioOnly = jarvis.optBoolean("audio_only"),
             proactiveEvents = jarvis.optBoolean("proactive_events"),
             singleModel = jarvis.optBoolean("single_model", true),
             fastModelConfigured = jarvis.optBoolean("fast_model_configured"),
@@ -52,8 +53,16 @@ internal class JarvisGatewayApi(
         )
     }
 
-    suspend fun createSession(mode: JarvisInitiativeMode, goal: String): JarvisRemoteSession {
+    suspend fun createSession(
+        mode: JarvisInitiativeMode,
+        goal: String,
+        audioOnly: Boolean = false
+    ): JarvisRemoteSession {
         val body = JSONObject().put("mode", mode.wireValue).put("goal", goal.take(2_000))
+        if (audioOnly) {
+            // Modalita' solo voce: la gateway non deve mai richiedere fotogrammi.
+            body.put("audio_only", true).put("view_paused", true)
+        }
         return parseSession(execute(jsonRequest("$root/jarvis/sessions", body).post()))
     }
 

@@ -93,6 +93,7 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
         mutableStateOf(state.objective.orEmpty())
     }
     var preferPhoneDebug by rememberSaveable { mutableStateOf(false) }
+    var audioOnlyRequested by rememberSaveable { mutableStateOf(false) }
     var pendingStart by remember { mutableStateOf(false) }
     val requiredPermissions = remember {
         buildList {
@@ -128,6 +129,9 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
     LaunchedEffect(state.active, state.objective) {
         if (state.active) objective = state.objective.orEmpty()
     }
+    LaunchedEffect(state.active, state.audioOnly) {
+        if (state.active) audioOnlyRequested = state.audioOnly
+    }
     LaunchedEffect(pendingStart) {
         if (!pendingStart) return@LaunchedEffect
         pendingStart = false
@@ -137,7 +141,8 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
             apiKey = apiKey,
             mode = requestedMode,
             objective = objective.trim(),
-            preferPhoneDebug = BuildConfig.DEBUG && preferPhoneDebug
+            preferPhoneDebug = BuildConfig.DEBUG && preferPhoneDebug,
+            audioOnly = audioOnlyRequested
         )
     }
 
@@ -197,6 +202,65 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
 
         item {
             JarvisWaveform()
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(AppColors.Accent)
+                    )
+                    Text(
+                        "Sensore",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = AppleType.RowTitle
+                    )
+                }
+                AppleGlass(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        JarvisSourceButton(
+                            label = "Vista occhiali",
+                            selected = !audioOnlyRequested,
+                            enabled = !state.active,
+                            modifier = Modifier.weight(1f),
+                            onClick = { audioOnlyRequested = false }
+                        )
+                        JarvisSourceButton(
+                            label = "Solo voce",
+                            selected = audioOnlyRequested,
+                            enabled = !state.active,
+                            modifier = Modifier.weight(1f),
+                            onClick = { audioOnlyRequested = true }
+                        )
+                    }
+                }
+                Text(
+                    if (audioOnlyRequested) {
+                        "Modalita' solo voce: la telecamera degli occhiali non viene mai avviata, " +
+                            "il LED resta spento. Microfono e risposte passano dal Bluetooth degli occhiali."
+                    } else {
+                        "La telecamera degli occhiali viene accesa e il LED resta attivo durante la sessione."
+                    },
+                    color = AppColors.Muted,
+                    fontSize = AppleType.Footnote,
+                    lineHeight = 20.sp
+                )
+            }
         }
 
         item {
@@ -358,7 +422,15 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
             JarvisPanel(title = "Stato sessione") {
                 JarvisStatusRow("Sessione", phaseLabel)
                 JarvisStatusRow("Occhiali", state.deviceStatus.orEmpty().ifBlank { "Non connessi" })
-                JarvisStatusRow("Video", if (state.active && state.visionActive) "Attivo" else if (state.active) "In pausa" else "Inattivo")
+                JarvisStatusRow(
+                    "Video",
+                    when {
+                        state.audioOnly -> "Off (telecamera spenta)"
+                        state.active && state.visionActive -> "Attivo"
+                        state.active -> "In pausa"
+                        else -> "Inattivo"
+                    }
+                )
                 JarvisStatusRow("Audio", state.audioRoute.orEmpty().ifBlank { "Non instradato" })
                 JarvisStatusRow("Gateway", gatewayLabel)
                 if (state.singleModel) {
@@ -506,17 +578,19 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IconButton(
-                        onClick = {
-                            if (state.visionActive) JarvisSessionController.pauseView(context)
-                            else JarvisSessionController.resumeView(context)
+                    if (!state.audioOnly) {
+                        IconButton(
+                            onClick = {
+                                if (state.visionActive) JarvisSessionController.pauseView(context)
+                                else JarvisSessionController.resumeView(context)
+                            }
+                        ) {
+                            Icon(
+                                if (state.visionActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (state.visionActive) "Pausa vista" else "Riprendi vista",
+                                tint = Color.White
+                            )
                         }
-                    ) {
-                        Icon(
-                            if (state.visionActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (state.visionActive) "Pausa vista" else "Riprendi vista",
-                            tint = Color.White
-                        )
                     }
                     IconButton(
                         onClick = { JarvisSessionController.stop(context) }
@@ -738,6 +812,37 @@ private fun JarvisStatusRow(label: String, value: String) {
                 .padding(top = 10.dp)
                 .height(0.5.dp)
                 .background(Color.White.copy(alpha = 0.08f))
+        )
+    }
+}
+
+@Composable
+private fun JarvisSourceButton(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        contentPadding = PaddingValues(vertical = 8.dp, horizontal = 4.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) AppColors.Accent else Color.Transparent,
+            contentColor = if (selected) Color(0xFF171009) else Color.White,
+            disabledContainerColor = Color.Transparent,
+            disabledContentColor = Color.White.copy(alpha = 0.4f)
+        )
+    ) {
+        Text(
+            label,
+            fontSize = AppleType.RowTitleSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
     }
 }

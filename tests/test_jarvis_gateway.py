@@ -105,6 +105,7 @@ class JarvisGatewayPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(enabled["enabled"])
         self.assertTrue(enabled["proactive_events"])
         self.assertTrue(enabled["single_model"])
+        self.assertTrue(enabled["audio_only"])
         self.assertTrue(enabled["observer_model_configured"])
         self.assertEqual("adaptive_single_model", enabled["direct_questions_route"])
         self.assertNotIn("secret", encoded)
@@ -262,6 +263,84 @@ class JarvisGatewayPatchTests(unittest.IsolatedAsyncioTestCase):
             self.runtime["_hermes_hub_jarvis_fast_call"] = original_compact
             self.runtime["_hermes_hub_jarvis_reasoning_call"] = original_agent
         self.assertEqual(0, calls["agent"])
+
+    def test_audio_only_session_is_public_and_forces_view_paused(self):
+        create = self.runtime["_hermes_hub_jarvis_new_session"]
+        public = self.runtime["_hermes_hub_jarvis_public_session"]
+        session = create({"mode": "questions_only", "audio_only": True})
+        self.assertTrue(session["audio_only"])
+        self.assertTrue(session["view_paused"])
+        payload = public(session)
+        self.assertTrue(payload["audio_only"])
+        self.assertTrue(payload["view_paused"])
+        default = create({"mode": "assistive"})
+        self.assertFalse(default["audio_only"])
+        self.assertFalse(default["view_paused"])
+
+    def test_voice_view_control_refuses_in_audio_only_sessions(self):
+        create = self.runtime["_hermes_hub_jarvis_new_session"]
+        control = self.runtime["_hermes_hub_jarvis_voice_control"]
+        session = create({"mode": "assistive", "audio_only": True})
+        reply = control(session, "riprendi la vista")
+        self.assertIsNotNone(reply)
+        self.assertIn("solo voce", reply)
+        self.assertTrue(session["view_paused"])
+
+    async def test_audio_only_direct_question_runs_without_frames(self):
+        create = self.runtime["_hermes_hub_jarvis_new_session"]
+        direct = self.runtime["_hermes_hub_jarvis_direct_turn"]
+        session = create({"mode": "questions_only", "audio_only": True})
+        seen = {}
+
+        async def fake_compact(_adapter, _session, frame, _question):
+            seen["frame"] = frame
+            return (
+                {
+                    "action": "respond_simple",
+                    "observation": "Nessuna scena da osservare.",
+                    "reason": "Risposta solo voce.",
+                    "confidence": 0.9,
+                    "importance": 0.2,
+                    "urgency": 0.1,
+                    "utility": 0.8,
+                    "reply": "Ti sento, ma in questa modalita' non posso vederti.",
+                    "needs_agent": False,
+                    "event_key": "solo-voce",
+                    "memory_update": None,
+                    "recommended_frame_ids": [],
+                },
+                {"total_ms": 5.0},
+            )
+
+        async def fail_agent(*_args, **_kwargs):
+            raise AssertionError("Hermes Agent non doveva essere chiamato")
+
+        original_compact = self.runtime["_hermes_hub_jarvis_fast_call"]
+        original_agent = self.runtime["_hermes_hub_jarvis_reasoning_call"]
+        self.runtime["_hermes_hub_jarvis_fast_call"] = fake_compact
+        self.runtime["_hermes_hub_jarvis_reasoning_call"] = fail_agent
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"HERMES_JARVIS_MOCK_MODE": "1", "HERMES_JARVIS_SINGLE_MODEL": "1"},
+                clear=False,
+            ):
+                result = await direct(types.SimpleNamespace(), session, "Come stai?", None)
+        finally:
+            self.runtime["_hermes_hub_jarvis_fast_call"] = original_compact
+            self.runtime["_hermes_hub_jarvis_reasoning_call"] = original_agent
+        self.assertIsNone(seen["frame"])
+        self.assertEqual("compact", result["route"])
+        self.assertEqual("Ti sento, ma in questa modalita' non posso vederti.", result["text"])
+
+    async def test_frameless_direct_turn_still_rejected_for_vision_sessions(self):
+        create = self.runtime["_hermes_hub_jarvis_new_session"]
+        direct = self.runtime["_hermes_hub_jarvis_direct_turn"]
+        session = create({"mode": "assistive"})
+        with mock.patch.dict(os.environ, {"HERMES_JARVIS_MOCK_MODE": "1"}, clear=False):
+            with self.assertRaises(ValueError) as raised:
+                await direct(types.SimpleNamespace(), session, "Cosa vedi?", None)
+        self.assertEqual("frame_required", str(raised.exception))
 
     def test_initiative_policy_enforces_mode_cooldown_and_deduplication(self):
         create = self.runtime["_hermes_hub_jarvis_new_session"]

@@ -7,6 +7,7 @@ import com.nemoclaw.chat.AppSettings
 import com.nemoclaw.chat.VoiceTurnController
 import com.nemoclaw.chat.captureVoiceUtterance
 import com.nemoclaw.chat.captureVoiceUtteranceFromPcm
+import com.nemoclaw.chat.hasBluetoothCommunicationDevice
 import com.nemoclaw.chat.loadVoiceProfile
 import com.nemoclaw.chat.routeVoiceBluetooth
 import com.nemoclaw.chat.synthesizeAndPlayVoiceStream
@@ -58,6 +59,7 @@ internal object JarvisSessionController {
     private var speechJob: Job? = null
     private var source: JarvisFrameSource? = null
     private var preferPhoneDebug = false
+    private var audioOnlySession = false
     private var reconnectAttempts = 0
     private var api: JarvisGatewayApi? = null
     private var settings: AppSettings? = null
@@ -74,7 +76,8 @@ internal object JarvisSessionController {
         apiKey: String?,
         mode: JarvisInitiativeMode,
         objective: String,
-        preferPhoneDebug: Boolean
+        preferPhoneDebug: Boolean,
+        audioOnly: Boolean = false
     ) {
         viewTransitionGeneration.incrementAndGet()
         if (_state.value.active) {
@@ -84,7 +87,15 @@ internal object JarvisSessionController {
         val job = controllerScope.launch(start = CoroutineStart.LAZY) {
             lifecycleMutex.withLock {
                 stopLocked(context.applicationContext, notifyGateway = true)
-                startLocked(context.applicationContext, settings, apiKey, mode, objective, preferPhoneDebug)
+                startLocked(
+                    context.applicationContext,
+                    settings,
+                    apiKey,
+                    mode,
+                    objective,
+                    preferPhoneDebug,
+                    audioOnly
+                )
             }
         }
         startupJob = job
@@ -194,7 +205,8 @@ internal object JarvisSessionController {
         configuredApiKey: String?,
         mode: JarvisInitiativeMode,
         objective: String,
-        preferPhoneDebug: Boolean
+        preferPhoneDebug: Boolean,
+        audioOnly: Boolean
     ) {
         lifecycle.tryTransition(JarvisLifecycleEvent.START_REQUESTED)
         _state.value = JarvisUiState(
@@ -222,30 +234,50 @@ internal object JarvisSessionController {
             startService(context)
             val remoteCapabilities = gateway.capabilities()
             check(remoteCapabilities.enabled) { "Jarvis Mode non abilitato sul gateway." }
-            check(remoteCapabilities.vision) { "Visione Jarvis non disponibile sul gateway." }
+            if (!audioOnly) {
+                check(remoteCapabilities.vision) { "Visione Jarvis non disponibile sul gateway." }
+            }
             capabilities = remoteCapabilities
-            val remote = gateway.createSession(mode, objective)
+            audioOnlySession = audioOnly
+            val remote = gateway.createSession(mode, objective, audioOnly)
             _state.value = _state.value.copy(sessionId = remote.id)
-            val uploadChannel = Channel<SampledFrame>(
-                capacity = 1,
-                onBufferOverflow = BufferOverflow.DROP_OLDEST
-            )
-            frameUploadChannel = uploadChannel
-            startFrameUploader(gateway, remote.id, uploadChannel)
-            val frameSource = openFrameSource(context, preferPhoneDebug)
+            var deviceLabel = "Solo voce (fotocamera spenta)"
+            var audioRouteLabel = "Microfono telefono"
+            if (audioOnly) {
+                // Solo voce: la sessione DAT degli occhiali NON viene aperta, quindi
+                // il LED della fotocamera resta spento. Gli occhiali si usano come
+                // normale auricolare Bluetooth (microfono + audio via HFP).
+                routeVoiceBluetooth(context, true)
+                audioRouteLabel = if (hasBluetoothCommunicationDevice(context)) {
+                    "Microfono occhiali (Bluetooth)"
+                } else {
+                    "Microfono telefono (Bluetooth degli occhiali non disponibile)"
+                }
+            } else {
+                val uploadChannel = Channel<SampledFrame>(
+                    capacity = 1,
+                    onBufferOverflow = BufferOverflow.DROP_OLDEST
+                )
+                frameUploadChannel = uploadChannel
+                startFrameUploader(gateway, remote.id, uploadChannel)
+                val frameSource = openFrameSource(context, preferPhoneDebug)
+                deviceLabel = frameSource.label
+                // Il DAT espone solo la telecamera e il Bluetooth degli occhiali
+                // spegnerebbe la sessione DAT: il microfono resta quello del telefono.
+                routeVoiceBluetooth(context, false)
+                audioRouteLabel = if (frameSource.providesAudio) "Microfono occhiali (DAT)" else "Microfono telefono"
+            }
             reconnectAttempts = 0
             lifecycle.tryTransition(JarvisLifecycleEvent.LISTENING_READY)
-            // Il DAT espone solo la telecamera e il Bluetooth degli occhiali
-            // spegnerebbe la sessione DAT: il microfono resta quello del telefono.
-            routeVoiceBluetooth(context, false)
             _state.value = _state.value.copy(
                 phase = JarvisPhase.ACTIVE,
                 active = true,
                 sessionId = remote.id,
                 initiativeMode = remote.mode,
-                visionActive = !remote.viewPaused,
-                deviceStatus = frameSource.label,
-                audioRoute = if (frameSource.providesAudio) "Microfono occhiali (DAT)" else "Microfono telefono",
+                visionActive = !audioOnly && !remote.viewPaused,
+                audioOnly = audioOnly,
+                deviceStatus = deviceLabel,
+                audioRoute = audioRouteLabel,
                 gatewayStatus = "Raggiungibile",
                 singleModel = remoteCapabilities.singleModel,
                 fastModelAvailable = remoteCapabilities.fastModelConfigured,
@@ -576,6 +608,7 @@ internal object JarvisSessionController {
     }
 
     private fun updateView(context: Context, paused: Boolean) {
+        if (audioOnlySession) return
         val requested = _state.value
         val sessionId = requested.sessionId ?: return
         val generation = viewTransitionGeneration.incrementAndGet()
@@ -675,6 +708,7 @@ internal object JarvisSessionController {
         runCatching { source?.stop() }
         source = null
         reconnectAttempts = 0
+        audioOnlySession = false
         routeVoiceBluetooth(context, false)
         val sessionId = old.sessionId
         if (notifyGateway && !sessionId.isNullOrBlank()) runCatching { api?.deleteSession(sessionId) }
