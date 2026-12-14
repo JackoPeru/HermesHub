@@ -26,7 +26,7 @@ _MODEL_ROUTE_TOOLSETS_MARKER = "# HERMES_HUB_MODEL_ROUTE_TOOLSETS_V1"
 _MODEL_ROUTE_LIMITS_MARKER = "# HERMES_HUB_MODEL_ROUTE_LIMITS_V1"
 _MODEL_ROUTE_MAX_TOKENS_MARKER = "# HERMES_HUB_MODEL_ROUTE_MAX_TOKENS_V1"
 _MODEL_ROUTE_MAX_TOKENS_FIX_MARKER = "# HERMES_HUB_MODEL_ROUTE_MAX_TOKENS_FIX_V1"
-_JARVIS_MARKER = "# HERMES_HUB_JARVIS_MODE_V1"
+_JARVIS_MARKER = "# HERMES_HUB_JARVIS_MODE_V2"
 _JARVIS_RUNTIME_BEGIN = "# HERMES_HUB_JARVIS_RUNTIME_BEGIN"
 _JARVIS_RUNTIME_END = "# HERMES_HUB_JARVIS_RUNTIME_END"
 _JARVIS_HANDLERS_BEGIN = "    # HERMES_HUB_JARVIS_HANDLERS_BEGIN"
@@ -2803,7 +2803,7 @@ def _patch_jarvis_v1(text: str) -> tuple[str, list[str]]:
     if _JARVIS_MARKER in text:
         return text, changes
     runtime = r'''# HERMES_HUB_JARVIS_RUNTIME_BEGIN
-# HERMES_HUB_JARVIS_MODE_V1
+# HERMES_HUB_JARVIS_MODE_V2
 def _hermes_hub_jarvis_env_bool(name: str, default: bool = False) -> bool:
     raw = str(os.environ.get(name, "1" if default else "0")).strip().lower()
     return raw in {"1", "true", "yes", "on"}
@@ -4691,7 +4691,7 @@ async def _hermes_hub_jarvis_session_or_none(
         changes.append("Jarvis handler boundary v1")
 
     handlers = r'''    # HERMES_HUB_JARVIS_HANDLERS_BEGIN
-    # HERMES_HUB_JARVIS_MODE_V1
+    # HERMES_HUB_JARVIS_MODE_V2
     async def _handle_jarvis_create_session(self, request: "web.Request") -> "web.Response":
         auth_error = self._check_auth(request)
         if auth_error is not None:
@@ -5070,7 +5070,7 @@ async def _hermes_hub_jarvis_session_or_none(
         changes.append("Jarvis endpoint handlers v1")
 
     capabilities = r'''            # HERMES_HUB_JARVIS_CAPABILITIES_BEGIN
-            # HERMES_HUB_JARVIS_MODE_V1
+            # HERMES_HUB_JARVIS_MODE_V2
             "jarvis": _hermes_hub_jarvis_capabilities(),
             # HERMES_HUB_JARVIS_CAPABILITIES_END'''
     text, changed = _upsert_versioned_block(
@@ -5089,7 +5089,7 @@ async def _hermes_hub_jarvis_session_or_none(
         route_begin = "        # HERMES_HUB_JARVIS_ROUTES_BEGIN"
         route_end = "        # HERMES_HUB_JARVIS_ROUTES_END"
         routes = r'''        # HERMES_HUB_JARVIS_ROUTES_BEGIN
-        # HERMES_HUB_JARVIS_MODE_V1
+        # HERMES_HUB_JARVIS_MODE_V2
         routes.extend([
             ("POST", "/v1/jarvis/sessions", self._handle_jarvis_create_session),
             ("GET", "/v1/jarvis/sessions/{session_id}", self._handle_jarvis_get_session),
@@ -5106,7 +5106,7 @@ async def _hermes_hub_jarvis_session_or_none(
         route_begin = _JARVIS_ROUTES_BEGIN
         route_end = _JARVIS_ROUTES_END
         routes = r'''            # HERMES_HUB_JARVIS_ROUTES_BEGIN
-            # HERMES_HUB_JARVIS_MODE_V1
+            # HERMES_HUB_JARVIS_MODE_V2
             self._app.on_cleanup.append(self._handle_jarvis_cleanup)
             self._app.router.add_post("/v1/jarvis/sessions", self._handle_jarvis_create_session)
             self._app.router.add_get("/v1/jarvis/sessions/{session_id}", self._handle_jarvis_get_session)
