@@ -2930,6 +2930,7 @@ def _hermes_hub_jarvis_runtime(adapter: Any) -> Dict[str, Any]:
         "model_ready": asyncio.Event(),
         "model_ready_error": None,
         "activation_task": None,
+        "activation_started_at": None,
         "lock": asyncio.Lock(),
         "fast_sem": asyncio.Semaphore(
             _hermes_hub_jarvis_env_int("HERMES_JARVIS_MAX_CONCURRENT_FAST", 1, 1, 16)
@@ -2977,11 +2978,37 @@ async def _hermes_hub_jarvis_manager_call(action: str, timeout: float = 420.0) -
     return await asyncio.to_thread(_post)
 
 
+def _hermes_hub_jarvis_engine_alive() -> bool:
+    # Live probe of the resident reasoning engine: never claim "model ready"
+    # from stale runtime state if the engine process is actually down.
+    route = _hermes_hub_jarvis_reasoning_route()
+    base = str((route or {}).get("base_url") or "").rstrip("/")
+    if not base:
+        return False
+    import urllib.request as _urllib_request
+
+    try:
+        request = _urllib_request.Request(
+            base + "/v1/models", method="GET", headers={"Accept": "application/json"}
+        )
+        with _urllib_request.urlopen(request, timeout=3) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
 async def _hermes_hub_jarvis_on(adapter: Any) -> Dict[str, Any]:
     runtime = _hermes_hub_jarvis_runtime(adapter)
     async with runtime["model_lock"]:
         if runtime.get("model_mode") == "qwen4":
-            return {"ok": True, "unchanged": True}
+            if runtime["model_ready"].is_set() and await asyncio.to_thread(
+                _hermes_hub_jarvis_engine_alive
+            ):
+                return {"ok": True, "unchanged": True}
+            # Engine declared resident but not answering: drop the stale
+            # state and fall through to a real (re)activation.
+            runtime["model_ready"].clear()
+            runtime["model_mode"] = None
         runtime["model_mode"] = "loading_qwen4"
         runtime["model_ready_error"] = None
         try:
@@ -3050,12 +3077,48 @@ def _hermes_hub_jarvis_start_activation(adapter: Any) -> None:
         return
     runtime["model_ready"].clear()
     runtime["activation_task"] = asyncio.create_task(_hermes_hub_jarvis_activate(adapter))
+    runtime["activation_started_at"] = time.time()
+    for session in list(runtime["sessions"].values()):
+        if session.get("status") != "ended":
+            _hermes_hub_jarvis_publish(session, "model.loading", phase="loading")
 
 
-def _hermes_hub_jarvis_public_session(session: Dict[str, Any]) -> Dict[str, Any]:
+def _hermes_hub_jarvis_model_status(runtime: Dict[str, Any]) -> Dict[str, Any]:
+    """Client-visible model state for the Jarvis UI: phase, backend and
+    elapsed seconds while a (re)load is in flight."""
+    mode = runtime.get("model_mode")
+    error = runtime.get("model_ready_error")
+    if mode == "loading_qwen4":
+        phase = "loading"
+    elif mode == "loading_flash":
+        phase = "releasing"
+    elif mode == "qwen4" and runtime["model_ready"].is_set():
+        phase = "ready"
+    elif error:
+        phase = "error"
+    else:
+        phase = "idle"
+    started = runtime.get("activation_started_at") or 0.0
+    backend = "qwen4" if mode in ("qwen4", "loading_qwen4") else (
+        "flash" if mode == "flash" else None
+    )
+    elapsed = 0
+    if phase in ("loading", "releasing") and started:
+        elapsed = round(max(0.0, time.time() - started), 1)
+    return {
+        "phase": phase,
+        "backend": backend,
+        "error": error if phase == "error" else None,
+        "elapsed_s": elapsed,
+    }
+
+
+def _hermes_hub_jarvis_public_session(
+    session: Dict[str, Any], runtime: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     window = session.get("conversation_window") or {}
     now = time.time()
-    return {
+    public = {
         "id": session["id"],
         "status": session["status"],
         "model_ready": bool(session.get("model_ready")),
@@ -3084,6 +3147,9 @@ def _hermes_hub_jarvis_public_session(session: Dict[str, Any]) -> Dict[str, Any]
             "turn_count": int(window.get("turn_count") or 0),
         },
     }
+    if runtime is not None:
+        public["model_status"] = _hermes_hub_jarvis_model_status(runtime)
+    return public
 
 
 def _hermes_hub_jarvis_new_session(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -4652,18 +4718,24 @@ async def _hermes_hub_jarvis_session_or_none(
         _hermes_hub_jarvis_ensure_sweeper(self)
         _hermes_hub_jarvis_start_activation(self)
         # A session opened while Qwen4 is already resident gets no activation
-        # event, so reflect the current runtime state immediately.
+        # event, so reflect the current runtime state immediately — but only
+        # after a live probe: a crashed engine must never look ready.
         if runtime["model_ready"].is_set():
-            session["model_ready"] = True
-            _hermes_hub_jarvis_publish(
-                session,
-                "assistant.speak",
-                text="Modello pronto.",
-                route="system",
-                autonomous=True,
-            )
+            if await asyncio.to_thread(_hermes_hub_jarvis_engine_alive):
+                session["model_ready"] = True
+                _hermes_hub_jarvis_publish(
+                    session,
+                    "assistant.speak",
+                    text="Modello pronto.",
+                    route="system",
+                    autonomous=True,
+                )
+            else:
+                runtime["model_ready"].clear()
+                runtime["model_mode"] = None
+                _hermes_hub_jarvis_start_activation(self)
         _hermes_hub_jarvis_publish(session, "session.ready", mode=session["mode"])
-        return web.json_response(_hermes_hub_jarvis_public_session(session), status=201)
+        return web.json_response(_hermes_hub_jarvis_public_session(session, runtime), status=201)
 
     async def _handle_jarvis_get_session(self, request: "web.Request") -> "web.Response":
         auth_error = self._check_auth(request)
@@ -4672,7 +4744,9 @@ async def _hermes_hub_jarvis_session_or_none(
         session = await _hermes_hub_jarvis_session_or_none(self, request.match_info.get("session_id", ""))
         if session is None:
             return _hermes_hub_jarvis_error("session_not_found", "Sessione Jarvis non trovata.", 404)
-        return web.json_response(_hermes_hub_jarvis_public_session(session))
+        return web.json_response(
+            _hermes_hub_jarvis_public_session(session, _hermes_hub_jarvis_runtime(self))
+        )
 
     async def _handle_jarvis_patch_session(self, request: "web.Request") -> "web.Response":
         auth_error = self._check_auth(request)
@@ -4715,11 +4789,13 @@ async def _hermes_hub_jarvis_session_or_none(
         session["updated_at"] = time.time()
         if session["status"] == "ended":
             runtime = _hermes_hub_jarvis_runtime(self)
-            public = _hermes_hub_jarvis_public_session(session)
+            public = _hermes_hub_jarvis_public_session(session, runtime)
             await _hermes_hub_jarvis_drop_session(runtime, session["id"], "client_ended")
             return web.json_response(public)
         _hermes_hub_jarvis_publish(session, "session.updated", mode=session["mode"], status=session["status"])
-        return web.json_response(_hermes_hub_jarvis_public_session(session))
+        return web.json_response(
+            _hermes_hub_jarvis_public_session(session, _hermes_hub_jarvis_runtime(self))
+        )
 
     async def _handle_jarvis_delete_session(self, request: "web.Request") -> "web.Response":
         auth_error = self._check_auth(request)

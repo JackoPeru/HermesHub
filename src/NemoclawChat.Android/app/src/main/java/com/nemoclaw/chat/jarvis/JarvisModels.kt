@@ -39,8 +39,28 @@ internal data class JarvisRemoteSession(
     val id: String,
     val status: String,
     val mode: JarvisInitiativeMode,
-    val viewPaused: Boolean
+    val viewPaused: Boolean,
+    val modelStatus: JarvisModelStatus? = null
 )
+
+internal data class JarvisModelStatus(
+    val phase: String = "idle",
+    val backend: String? = null,
+    val elapsedS: Int = 0,
+    val error: String? = null
+) {
+    companion object {
+        fun parse(json: JSONObject): JarvisModelStatus? {
+            val obj = json.optJSONObject("model_status") ?: return null
+            return JarvisModelStatus(
+                phase = obj.optString("phase", "idle").ifBlank { "idle" },
+                backend = obj.optString("backend").takeIf { it.isNotBlank() },
+                elapsedS = obj.optInt("elapsed_s", 0),
+                error = obj.optString("error").takeIf { it.isNotBlank() }
+            )
+        }
+    }
+}
 
 internal data class JarvisTurnResult(
     val text: String,
@@ -61,6 +81,7 @@ internal data class JarvisEvent(
     val autonomous: Boolean,
     val errorCode: String?,
     val errorMessage: String?,
+    val modelError: String?,
     val totalLatencyMs: Long?
 ) {
     companion object {
@@ -80,6 +101,7 @@ internal data class JarvisEvent(
                 autonomous = body.optBoolean("autonomous", false),
                 errorCode = body.optString("code").takeIf { it.isNotBlank() },
                 errorMessage = body.optString("message").takeIf { it.isNotBlank() },
+                modelError = body.optString("error").takeIf { it.isNotBlank() },
                 totalLatencyMs = metrics?.optDouble("total_ms")
                     ?.takeIf { it.isFinite() && it >= 0.0 }
                     ?.toLong()
@@ -113,5 +135,9 @@ internal data class JarvisUiState(
     val feedbackStatus: String? = null,
     val lastLatencyMs: Long? = null,
     val transcript: String? = null,
+    val modelPhase: String? = null,
+    val modelBackend: String? = null,
+    val modelElapsedS: Int = 0,
+    val modelError: String? = null,
     val error: String? = null
 )

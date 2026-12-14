@@ -147,6 +147,13 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
     }
 
     val phaseLabel = jarvisPhaseLabel(state.phase.toString())
+    val modelStatusLabel = when (state.modelPhase) {
+        "loading" -> "Caricamento ${state.modelBackend ?: "Qwen4"} — ${state.modelElapsedS}s"
+        "releasing" -> "Ripristino del modello precedente…"
+        "ready" -> "Pronto (${state.modelBackend ?: "Qwen4"})"
+        "error" -> "Non pronto: ${state.modelError ?: "caricamento fallito"}"
+        else -> null
+    }
     val gatewayLabel = state.gatewayStatus.orEmpty().ifBlank {
         if (settings.gatewayUrl.isBlank()) "Da configurare" else "Configurato"
     }
@@ -421,6 +428,9 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
         item {
             JarvisPanel(title = "Stato sessione") {
                 JarvisStatusRow("Sessione", phaseLabel)
+                if (modelStatusLabel != null) {
+                    JarvisStatusRow("Caricamento modello", modelStatusLabel)
+                }
                 JarvisStatusRow("Occhiali", state.deviceStatus.orEmpty().ifBlank { "Non connessi" })
                 JarvisStatusRow(
                     "Video",

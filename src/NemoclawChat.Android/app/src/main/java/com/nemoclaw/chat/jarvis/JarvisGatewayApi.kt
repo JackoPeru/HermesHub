@@ -81,6 +81,10 @@ internal class JarvisGatewayApi(
         return parseSession(execute(jsonRequest(sessionUrl(sessionId), body).patch()))
     }
 
+    suspend fun fetchSession(sessionId: String): JarvisRemoteSession {
+        return parseSession(execute(request(sessionUrl(sessionId)).get().build()))
+    }
+
     suspend fun deleteSession(sessionId: String) {
         execute(request(sessionUrl(sessionId)).delete().build())
     }
@@ -226,7 +230,8 @@ internal class JarvisGatewayApi(
             id = body.getString("id"),
             status = body.optString("status", "active"),
             mode = JarvisInitiativeMode.fromWire(body.optString("mode")),
-            viewPaused = body.optBoolean("view_paused")
+            viewPaused = body.optBoolean("view_paused"),
+            modelStatus = JarvisModelStatus.parse(body)
         )
     }
 

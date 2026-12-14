@@ -57,6 +57,7 @@ internal object JarvisSessionController {
     private var glassesAudioChannel: Channel<ByteArray>? = null
     private var glassesAudioJob: Job? = null
     private var speechJob: Job? = null
+    private var modelStatusJob: Job? = null
     private var source: JarvisFrameSource? = null
     private var preferPhoneDebug = false
     private var audioOnlySession = false
@@ -240,7 +241,14 @@ internal object JarvisSessionController {
             capabilities = remoteCapabilities
             audioOnlySession = audioOnly
             val remote = gateway.createSession(mode, objective, audioOnly)
-            _state.value = _state.value.copy(sessionId = remote.id)
+            val initialStatus = remote.modelStatus
+            _state.value = _state.value.copy(
+                sessionId = remote.id,
+                modelPhase = initialStatus?.phase,
+                modelBackend = initialStatus?.backend,
+                modelElapsedS = initialStatus?.elapsedS ?: 0,
+                modelError = initialStatus?.error
+            )
             var deviceLabel = "Solo voce (fotocamera spenta)"
             var audioRouteLabel = "Microfono telefono"
             if (audioOnly) {
@@ -288,6 +296,7 @@ internal object JarvisSessionController {
                 launch { eventLoop(context, gateway, remote.id, configuredSettings, configuredApiKey) }
                 launch { voiceLoop(context, gateway, remote.id, configuredSettings, configuredApiKey) }
             }
+            startModelStatusPolling(gateway, remote.id)
             refreshNotification(context)
         } catch (error: Throwable) {
             if (error is CancellationException) {
@@ -496,6 +505,19 @@ internal object JarvisSessionController {
                         "feedback.updated" -> _state.value = _state.value.copy(
                             feedbackStatus = "Feedback acquisito"
                         )
+                        "model.loading" -> _state.value = _state.value.copy(
+                            modelPhase = "loading",
+                            modelElapsedS = 0,
+                            modelError = null
+                        )
+                        "model.ready" -> _state.value = _state.value.copy(
+                            modelPhase = "ready",
+                            modelError = null
+                        )
+                        "model.failed" -> _state.value = _state.value.copy(
+                            modelPhase = "error",
+                            modelError = event.modelError ?: "Caricamento del modello fallito."
+                        )
                         "session.paused" -> _state.value = _state.value.copy(phase = JarvisPhase.PAUSED, visionActive = false)
                         "session.error" -> _state.value = _state.value.copy(
                             error = listOfNotNull(event.errorCode, event.errorMessage).joinToString(": ")
@@ -661,6 +683,32 @@ internal object JarvisSessionController {
         }
     }
 
+    /** Tiene la UI aggiornata sul caricamento del modello (Qwen4 vs flash)
+     *  anche quando nessun evento sta arrivando: polling leggero sulla
+     *  sessione finche' lo stato non e' pronto o in errore. */
+    private fun startModelStatusPolling(gateway: JarvisGatewayApi, sessionId: String) {
+        modelStatusJob?.cancel()
+        modelStatusJob = controllerScope.launch {
+            while (currentCoroutineContext().isActive && _state.value.sessionId == sessionId) {
+                val phase = _state.value.modelPhase
+                if (phase == "ready" || phase == "error" || phase == "idle") return@launch
+                delay(4_000)
+                if (_state.value.sessionId != sessionId) return@launch
+                runCatching { gateway.fetchSession(sessionId) }
+                    .onSuccess { remote ->
+                        val status = remote.modelStatus ?: return@onSuccess
+                        if (_state.value.sessionId != sessionId) return@onSuccess
+                        _state.value = _state.value.copy(
+                            modelPhase = status.phase,
+                            modelBackend = status.backend,
+                            modelElapsedS = status.elapsedS,
+                            modelError = status.error
+                        )
+                    }
+            }
+        }
+    }
+
     private fun startFrameUploader(
         gateway: JarvisGatewayApi,
         sessionId: String,
@@ -703,6 +751,8 @@ internal object JarvisSessionController {
         glassesAudioChannel = null
         speechJob?.cancelAndJoin()
         speechJob = null
+        modelStatusJob?.cancelAndJoin()
+        modelStatusJob = null
         sessionJob?.cancelAndJoin()
         sessionJob = null
         runCatching { source?.stop() }

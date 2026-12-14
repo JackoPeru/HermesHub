@@ -342,6 +342,61 @@ class JarvisGatewayPatchTests(unittest.IsolatedAsyncioTestCase):
                 await direct(types.SimpleNamespace(), session, "Cosa vedi?", None)
         self.assertEqual("frame_required", str(raised.exception))
 
+    def test_model_status_reports_phase_backend_and_elapsed(self):
+        status_for = self.runtime["_hermes_hub_jarvis_model_status"]
+        runtime = {
+            "model_mode": "loading_qwen4",
+            "model_ready": asyncio.Event(),
+            "model_ready_error": None,
+            "activation_started_at": time.time() - 12.0,
+        }
+        status = status_for(runtime)
+        self.assertEqual("loading", status["phase"])
+        self.assertEqual("qwen4", status["backend"])
+        self.assertGreaterEqual(status["elapsed_s"], 11.0)
+
+        runtime["model_mode"] = "qwen4"
+        runtime["model_ready"].set()
+        self.assertEqual("ready", status_for(runtime)["phase"])
+
+        runtime["model_ready"].clear()
+        runtime["model_ready_error"] = "manager /jarvis/on: HTTP 500"
+        status = status_for(runtime)
+        self.assertEqual("error", status["phase"])
+        self.assertIn("manager", status["error"])
+
+    async def test_activation_publishes_model_loading_then_failure_is_visible(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_JARVIS_MANAGER_KEY", None)
+            create = self.runtime["_hermes_hub_jarvis_new_session"]
+            start = self.runtime["_hermes_hub_jarvis_start_activation"]
+            session = create({"mode": "assistive"})
+            adapter = types.SimpleNamespace()
+            runtime = self.runtime["_hermes_hub_jarvis_runtime"](adapter)
+            runtime["sessions"][session["id"]] = session
+            start(adapter)
+            self.assertTrue(
+                any(event["type"] == "model.loading" for event in session["events"])
+            )
+            task = runtime["activation_task"]
+            self.assertIsNotNone(task)
+            await task
+            status = self.runtime["_hermes_hub_jarvis_model_status"](runtime)
+            self.assertEqual("error", status["phase"])
+            self.assertTrue(
+                any(event["type"] == "model.failed" for event in session["events"])
+            )
+
+    def test_session_snapshots_expose_model_status(self):
+        create = self.runtime["_hermes_hub_jarvis_new_session"]
+        public = self.runtime["_hermes_hub_jarvis_public_session"]
+        session = create({"mode": "assistive"})
+        self.assertNotIn("model_status", public(session))
+        runtime = {"model_mode": None, "model_ready": asyncio.Event(),
+                   "model_ready_error": None, "activation_started_at": None}
+        snapshot = public(session, runtime)
+        self.assertEqual("idle", snapshot["model_status"]["phase"])
+
     def test_initiative_policy_enforces_mode_cooldown_and_deduplication(self):
         create = self.runtime["_hermes_hub_jarvis_new_session"]
         decide = self.runtime["_hermes_hub_jarvis_initiative_decision"]

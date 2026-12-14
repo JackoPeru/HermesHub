@@ -657,6 +657,22 @@ class ReleaseConsistencyTests(unittest.TestCase):
         self.assertNotIn("STARTUP_ATTEMPTS", controller)
         self.assertNotIn("STARTUP_RETRY_DELAY", controller)
 
+    def test_jarvis_model_load_state_is_visible_in_app(self) -> None:
+        api = read("src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/jarvis/JarvisGatewayApi.kt")
+        controller = read("src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/jarvis/JarvisSessionController.kt")
+        screen = read("src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/jarvis/ui/JarvisModeScreen.kt")
+        # Stato del modello esposto dal gateway e consumato dall'app: niente
+        # piu' attesa cieca, la sezione Jarvis mostra fase, elapsed ed errore.
+        self.assertIn("suspend fun fetchSession(sessionId: String)", api)
+        self.assertIn("modelStatus = JarvisModelStatus.parse(body)", api)
+        self.assertIn('"model.loading"', controller)
+        self.assertIn('"model.ready"', controller)
+        self.assertIn('"model.failed"', controller)
+        self.assertIn("startModelStatusPolling(gateway, remote.id)", controller)
+        self.assertIn("modelStatusJob?.cancelAndJoin()", controller)
+        self.assertIn('"Caricamento modello"', screen)
+        self.assertIn('state.modelElapsedS', screen)
+
     def test_android_version_code_never_decreases_in_git_history(self) -> None:
         # Play-Store monotonicita: nessun versionCode mai committato puo
         # superare quello atteso (downgrade = update rifiutato).
