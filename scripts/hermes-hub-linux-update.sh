@@ -1085,7 +1085,8 @@ case "$ASSET_URL" in
     ;;
 esac
 if [ "$asset_url_allowed" != "true" ] && [ -n "${HERMES_HUB_UPDATE_ASSET_HOSTS:-}" ]; then
-  # shellcheck disable=SC2086: split intenzionale su spazi.
+  # Split intenzionale su spazi: direttiva shellcheck su riga propria.
+  # shellcheck disable=SC2086
   for asset_prefix in ${HERMES_HUB_UPDATE_ASSET_HOSTS:-}; do
     case "$ASSET_URL" in
       "$asset_prefix"*)
