@@ -64,3 +64,6 @@ artifacts/
 *.appx
 *.appxbundle
 *.tar.gz
+
+# residui test Robolectric (path Windows assoluti finiti in cwd relativo)
+src/NemoclawChat.Android/app/C:/

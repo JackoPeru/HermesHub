@@ -1,2 +1,0 @@
-profile_first_compose=32ms
-settings_first_compose=58ms
