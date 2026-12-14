@@ -4169,9 +4169,14 @@ async def do_llm_switch(target: str) -> dict:
         raise HTTPException(400, f"Unknown LLM backend {target!r}; choose {sorted(backends)}")
     current = llm_backend_name()
     if target == current:
-        return {"ok": True, "backend": current, "unchanged": True,
-                "base_url": CONFIG["llm"].get("base_url"),
-                "model": CONFIG["llm"].get("health_model")}
+        if await llm_online():
+            return {"ok": True, "backend": current, "unchanged": True,
+                    "base_url": CONFIG["llm"].get("base_url"),
+                    "model": CONFIG["llm"].get("health_model")}
+        # Backend dichiarato attivo ma l'engine non risponde (crash-loop):
+        # "unchanged" qui lasciava Jarvis senza modello pronto. Ricade nel
+        # percorso completo che ferma e riavvia il servizio target.
+        log.info("llm switch: %s dichiarato attivo ma offline: riavvio forzato", target)
     log.info("llm switch %s -> %s", current, target)
     if not await unload_llm():
         log.warning("llm switch: unload of %s failed", current)
