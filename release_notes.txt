@@ -1,8 +1,6 @@
-Hermes Hub 0.6.362 (Deleghe: backfill all'apertura della chat)
+Hermes Hub 0.6.363 (Deleghe: backfill all'apertura della chat + fix upgrade)
 
-- Patcher gateway: l'hook eventi del run-resume store registra ora ogni frame subagent.* (spawn_requested/start/complete) nella tabella run_subagents: run_id, subagent_id, task_index/task_count, goal, stato, tempi dichiarati. Upsert monotono per stato (un replay non degrada mai una riga), cap 24 righe per run.
-- Nuova rotta GET /v1/runs/{id}/subagents: espone quelle righe. Apre una chat con run attivo? HermesChat semina il pannello "Deleghe" con lo stato gia' affermato dal gateway, anche quando i frame originali sono fuori dal backlog del replay. Gateway senza rotta (404): lista vuota, nessun errore.
-- 5 test unit sul nuovo store (ciclo completo, replay, chiavi di fallback, cap) + guard idempotenza; client HermesChat 161+: parser dei frame e pannello (release app separata, feed proprio).
-- Docs allineate a 0.6.362; AssemblyVersion/FileVersion Windows riallineati (deriva 0.6.360).
-
-Asset: HermesHub-0.6.362-linux-gateway.tar.gz (gateway server) con sidecar .sha256 nella release. App Hub Android/Windows non ricostruite: nessun cambiamento lato app Hub in questa release.
+- Patcher gateway: l'hook eventi del run-resume store registra ogni frame subagent.* (spawn_requested/start/complete) nella tabella run_subagents: run_id, subagent_id, task_index/task_count, goal, stato, tempi dichiarati. Upsert monotono per stato (un replay non degrada mai una riga), cap 24 righe per run.
+- Rotta GET /v1/runs/{id}/subagents: espone quelle righe. Apre una chat con run attivo? HermesChat 162+ semina il pannello "Deleghe" con lo stato gia' affermato dal gateway, anche quando i frame originali sono fuori dal backlog del replay. Gateway senza rotta (404): lista vuota, nessun errore.
+- Fix 0.6.363 (importate per i gateway gia' patchati): la 0.6.362 pubblicava la rotta subagents senza l'handler corrispondente perche' il blocco handler e la tabella capability sono insert-one-shot e non vengono rigenerati su file gia' patchati. Su un gateway esistente l'adapter crashava su avvio (AttributeError: _handle_run_subagents) e la piattaforma API server non si sollevava (:8642 giu'). Due regole dedicate e idempotenti inseriscono ora handler e riga capability anche in upgrade. 3 test di regressione sul percorso di upgrade.
+- Asset: HermesHub-0.6.363-linux-gateway.tar.gz (gateway server) con sidecar .sha256 nella release. App Hub Android/Windows non ricostruite: nessun cambiamento lato app Hub in questa release.

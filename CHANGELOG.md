@@ -2,6 +2,10 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.363 - 2026-12-15
+
+- Patcher gateway (fix upgrade): il blocco route device viene rigenerato a ogni passata, ma il blocco handler grande e la tabella capability sono insert-one-shot e non vengono rigenerati su file già patchati. La 0.6.362 ha così pubblicato la rotta `GET /v1/runs/{id}/subagents` senza l'handler corrispondente: su un gateway già patchato l'adapter crasha su avvio (`AttributeError: _handle_run_subagents`) e la piattaforma API server non si solleva (:8642 giù). Due regole dedicate e idempotenti: `_handle_run_subagents` viene inserito prima dell'àncora `_handle_models` (stesso punto del blocco grande), e la riga `run_subagents` viene aggiunta alla tabella capability quando c'è già `run_followups`. Regressione test: `tests/test_device_security_subagents_patch.py` (installazione nuova, upgrade con handler mancante, upgrade con tabella capability vecchia, idempotenza su seconda passata).
+
 ## 0.6.362 - 2026-12-15
 
 - Patcher gateway: backfill delle deleghe. L'hook eventi del run-resume store registra ora ogni frame `subagent.*` in una tabella dedicata `run_subagents` (run_id, subagent_id, task_index/count, goal, stato, tempi dichiarati): upsert monotono per stato (un replay non degrada mai una riga), cap 24 righe/run. Nuova rotta `GET /v1/runs/{id}/subagents` che la espone: aprendo una chat con un run attivo, HermesChat popola il pannello "Deleghe" con lo stato già affermato dal gateway anche quando i frame originali sono fuori dal backlog del replay.

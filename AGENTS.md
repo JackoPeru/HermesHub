@@ -190,6 +190,6 @@ Prima della pubblicazione:
 
 ## Release corrente
 
-Versione corrente: `0.6.362`.
+Versione corrente: `0.6.363`.
 
 

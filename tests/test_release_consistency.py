@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.6.362"
-EXPECTED_ANDROID_VERSION_CODE = 362
+EXPECTED_VERSION = "0.6.363"
+EXPECTED_ANDROID_VERSION_CODE = 363
 
 
 def read(relative_path: str) -> str:
@@ -696,27 +696,29 @@ class ReleaseConsistencyTests(unittest.TestCase):
         self.assertLessEqual(max(codes), EXPECTED_ANDROID_VERSION_CODE)
 
     def test_release_notes_assets_exist_as_build_files(self) -> None:
-        # Ogni asset citato in release_notes.txt per la versione corrente
+        # Ogni asset CITATO in release_notes.txt per la versione corrente
         # deve esistere come file di build in artifacts/ o release-assets/.
         # Check valido solo dove i file di build vengono prodotti (build
         # locale/CI con artefatti): in un checkout pulito non esistono.
+        # Le release solo-gateway (niente app ricostruite) lo dichiarano
+        # esplicitamente: l'unico asset obbligatorio e' il linux-gateway.
         build_dirs = [d for d in (ROOT / "artifacts", ROOT / "release-assets")
                       if d.is_dir()]
         if not build_dirs:
             self.skipTest("nessuna cartella di build in questo checkout")
         notes = read("release_notes.txt")
-        expected_assets = {
-            f"HermesHub-{EXPECTED_VERSION}-android.apk",
-            f"HermesHub-{EXPECTED_VERSION}-linux-gateway.tar.gz",
-            f"NemoclawChat.Windows_{EXPECTED_VERSION}.0_x64.msix",
-        }
-        for asset in sorted(expected_assets):
-            self.assertIn(asset, notes)
+        gateway_asset = f"HermesHub-{EXPECTED_VERSION}-linux-gateway.tar.gz"
+        self.assertIn(gateway_asset, notes)
+        mentioned = set(re.findall(
+            r"HermesHub-[0-9][0-9.]*-(?:android\.apk|linux-gateway\.tar\.gz)"
+            r"|NemoclawChat\.Windows_[0-9][0-9.]*_[A-Za-z0-9_.-]*\.msix",
+            notes))
+        self.assertIn(gateway_asset, mentioned)
         names: set[str] = set()
         for root in (ROOT / "artifacts", ROOT / "release-assets"):
             if root.is_dir():
                 names.update(path.name for path in root.rglob("*") if path.is_file())
-        self.assertEqual([], sorted(a for a in expected_assets if a not in names))
+        self.assertEqual([], sorted(a for a in mentioned if a not in names))
 
 
 if __name__ == "__main__":

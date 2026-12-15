@@ -12520,28 +12520,6 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         cache[run_id] = followups
         return web.json_response({"followups": followups})
 
-    async def _handle_run_subagents(self, request: "web.Request") -> "web.Response":
-        """Backfill del pannello deleghe: lo stato dichiarato dei subagent del run.
-
-        Legge la tabella run_subagents popolata dall'hook degli eventi live:
-        solo ciò che il gateway ha affermato. Nessuna riga = lista vuota
-        (fallimento onesto), mai stati inventati dal server.
-        """
-        auth_error = self._check_auth(request)
-        if auth_error is not None:
-            return auth_error
-        run_id = str(request.match_info.get("run_id") or "")[:64]
-        if not run_id:
-            return web.json_response({"run_id": run_id, "subagents": []}, status=400)
-        rows: list = []
-        try:
-            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
-            if store is not None:
-                rows = store.list_subagents(run_id)
-        except Exception:
-            logger.debug("[hub] subagents backfill read failed", exc_info=True)
-        return web.json_response({"run_id": run_id, "subagents": rows})
-
     async def _handle_models(self, request: "web.Request") -> "web.Response":'''
         anchor = handlers_anchor
         text = text.replace(anchor, handlers, 1)
@@ -12575,6 +12553,39 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             text = text[:start] + device_routes[8:] + text[end:]
             changes.append("device security routes")
 
+    # Upgrade-safe per gli handler: il blocco device-handlers grande è
+    # insert-one-shot e NON viene rigenerato su file già patchati; le route
+    # invece sì. Se il file ha le route nuove ma l'handler di una di queste
+    # manca, l'adapter crasha su avvio (AttributeError, API server giù:
+    # regressione reale su 0.6.362 con _handle_run_subagents). Regola
+    # dedicata idempotente, àncora allo stesso punto del blocco grande.
+    if "async def _handle_run_subagents" not in text:
+        subagent_handler = '''    async def _handle_run_subagents(self, request: "web.Request") -> "web.Response":
+        """Backfill del pannello deleghe: lo stato dichiarato dei subagent del run.
+
+        Legge la tabella run_subagents popolata dall'hook degli eventi live:
+        solo ciò che il gateway ha affermato. Nessuna riga = lista vuota
+        (fallimento onesto), mai stati inventati dal server.
+        """
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        run_id = str(request.match_info.get("run_id") or "")[:64]
+        if not run_id:
+            return web.json_response({"run_id": run_id, "subagents": []}, status=400)
+        rows: list = []
+        try:
+            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
+            if store is not None:
+                rows = store.list_subagents(run_id)
+        except Exception:
+            logger.debug("[hub] subagents backfill read failed", exc_info=True)
+        return web.json_response({"run_id": run_id, "subagents": rows})
+
+'''
+        text = text.replace(handlers_anchor, subagent_handler + handlers_anchor, 1)
+        changes.append("run-subagents handler")
+
     if '("device_keys", ("GET/POST/DELETE", "/v1/hub/devices"))' not in text:
         # Tabella capability solo informativa e non presente in tutti i
         # layout: se manca si salta senza fallire (rotte/handler/gate sopra
@@ -12589,6 +12600,19 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
 '''
             text = text.replace(cap_anchor, capabilities, 1)
             changes.append("device security capabilities")
+
+    # Upgrade: la tabella capability e' insert-one-shot (guardata su
+    # device_keys); su un file gia' patchato le righe nuove vanno inserite
+    # da sole, altrimenti /v1/capabilities pubblicarebbe followups ma non
+    # run_subagents. Soft: tabella assente o riga followups assente = skip.
+    if '("run_followups"' in text and '("run_subagents"' not in text:
+        cap_line = '    ("run_followups", ("GET", "/v1/runs/{run_id}/followups")),\n'
+        if cap_line in text:
+            text = text.replace(
+                cap_line,
+                cap_line + '    ("run_subagents", ("GET", "/v1/runs/{run_id}/subagents")),\n',
+                1)
+            changes.append("run-subagents capability")
 
     # Idempotenza: le due gate si inseriscono dopo il preambolo auth, che
     # resta identico (matcherebbe di nuovo). Una sola guardia globale basta:
