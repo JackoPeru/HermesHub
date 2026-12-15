@@ -2,6 +2,11 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.362 - 2026-12-15
+
+- Patcher gateway: backfill delle deleghe. L'hook eventi del run-resume store registra ora ogni frame `subagent.*` in una tabella dedicata `run_subagents` (run_id, subagent_id, task_index/count, goal, stato, tempi dichiarati): upsert monotono per stato (un replay non degrada mai una riga), cap 24 righe/run. Nuova rotta `GET /v1/runs/{id}/subagents` che la espone: aprendo una chat con un run attivo, HermesChat popola il pannello "Deleghe" con lo stato già affermato dal gateway anche quando i frame originali sono fuori dal backlog del replay.
+- Docs: allineate a 0.6.362 (guard `test_release_documents_are_current` verde: la riga "Versione corrente" in AGENTS.md era ferma a 0.6.343 da ottobre); `AssemblyVersion`/`FileVersion` Windows riallineati (deriva da 0.6.360 introdotta con la 0.6.361).
+
 ## 0.6.361 - 2026-12-15
 
 - Patcher gateway: il run stream pubblico (`/v1/runs/{id}/events`) inoltra ora anche `subagent.spawn_requested`, non solo start/complete: un figlio di delegate_task in coda sulla pool saturata diventa visibile anche ai client chat (pannello "Deleghe" di HermesChat, come lo stack Subagent/Queued del desktop). Nessun campo nuovo: gli attributi sono già nella whitelist `_SUBAGENT_EVENT_KEYS`; applicazione soft: layout upstream senza l'ancora restano al comportamento precedente.

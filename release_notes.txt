@@ -1,8 +1,8 @@
-Hermes Hub 0.6.361 (Deleghe visibili anche ai client chat)
+Hermes Hub 0.6.362 (Deleghe: backfill all'apertura della chat)
 
-- Patcher gateway: il run stream pubblico (/v1/runs/{id}/events) inoltra ora anche subagent.spawn_requested, non solo start/complete. Un figlio di delegate_task che attende sulla pool saturata diventa visibile anche a chi non e' il desktop: HermesChat mostra il pannello "Deleghe" con le righe in coda, in esecuzione (cronometro live) e concluse (durata dichiarata).
-- Nessun campo nuovo sul filo: goal/task_index/task_count/subagent_id sono gia' nella whitelist _SUBAGENT_EVENT_KEYS di upstream; la regola e' soft (layout senza ancora restano al comportamento precedente) e idempotente.
-- Client HermesChat (app separata, feed proprio): parseSseData legge i frame subagent.*, il reducer mantiene la macchina a stati queued -> running -> done/failed/interrupted con chiave subagent_id (fallback task_index) e la azzera a fine turno; 8 test JVM sulla forma reale dei frame.
-- Docs di release allineate a 0.6.361.
+- Patcher gateway: l'hook eventi del run-resume store registra ora ogni frame subagent.* (spawn_requested/start/complete) nella tabella run_subagents: run_id, subagent_id, task_index/task_count, goal, stato, tempi dichiarati. Upsert monotono per stato (un replay non degrada mai una riga), cap 24 righe per run.
+- Nuova rotta GET /v1/runs/{id}/subagents: espone quelle righe. Apre una chat con run attivo? HermesChat semina il pannello "Deleghe" con lo stato gia' affermato dal gateway, anche quando i frame originali sono fuori dal backlog del replay. Gateway senza rotta (404): lista vuota, nessun errore.
+- 5 test unit sul nuovo store (ciclo completo, replay, chiavi di fallback, cap) + guard idempotenza; client HermesChat 161+: parser dei frame e pannello (release app separata, feed proprio).
+- Docs allineate a 0.6.362; AssemblyVersion/FileVersion Windows riallineati (deriva 0.6.360).
 
-Asset: HermesHub-0.6.361-linux-gateway.tar.gz (gateway server) con sidecar .sha256 nella release. App Hub Android/Windows non ricostruite: nessun cambiamento lato app in questa release.
+Asset: HermesHub-0.6.362-linux-gateway.tar.gz (gateway server) con sidecar .sha256 nella release. App Hub Android/Windows non ricostruite: nessun cambiamento lato app Hub in questa release.

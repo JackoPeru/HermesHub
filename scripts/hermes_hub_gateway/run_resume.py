@@ -69,6 +69,7 @@ NOTED_TOOLS_DEFAULT = frozenset()
 
 SUBAGENT_START = "subagent.start"
 SUBAGENT_COMPLETE = "subagent.complete"
+SUBAGENT_SPAWN_REQUESTED = "subagent.spawn_requested"
 
 _COLUMNS = (
     "run_id", "session_id", "hub_state", "user_goal", "history_count",
@@ -112,6 +113,15 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS run_user_stop ("
         "run_id TEXT PRIMARY KEY, stopped_at REAL NOT NULL)")
+    # Backfill per il pannello deleghe del client: lo stato dichiarato di ogni
+    # subagent di un run, non solo il conteggio in-flight (quello resta in
+    # sub_inflight_json per la semantica di resume).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS run_subagents ("
+        "run_id TEXT NOT NULL, sub_key TEXT NOT NULL, task_index INTEGER, task_count INTEGER, "
+        "goal TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', "
+        "started_at REAL, ended_at REAL, duration_s REAL, summary TEXT NOT NULL DEFAULT '', "
+        "updated_at REAL NOT NULL, PRIMARY KEY (run_id, sub_key))")
     conn.commit()
 
 
@@ -401,6 +411,107 @@ class ResumeStore:
         self._save_lists(run_id, completed, inflight, sub_inflight,
                          state=_checkpoint_state(str(row.get("hub_state") or "")))
         return self.get(run_id)  # type: ignore[return-value]
+
+    # Rank di stato per l'upsert: un replay non deve mai degradare una riga.
+    _SUBAGENT_RANK = {"queued": 0, "running": 1, "completed": 2, "failed": 2, "interrupted": 2}
+    _SUBAGENT_MAX_ROWS = 24
+
+    def record_subagent_event(self, run_id: str, event_type: str, kwargs: Dict[str, Any]) -> None:
+        """Upsert la riga backfill di un subagent dal frame live del gateway.
+
+        Solo lo stato dichiarato dagli eventi: spawn_requested -> queued,
+        start -> running, complete -> completed/failed/interrupted (dal payload).
+        Mai indovinare: un frame mancato lascia la riga com'era.
+        """
+        if event_type not in (SUBAGENT_SPAWN_REQUESTED, SUBAGENT_START, SUBAGENT_COMPLETE):
+            return
+        kw = dict(kwargs or {})
+        sub_key = str(kw.get("subagent_id") or kw.get("delegation_id") or "")
+        task_index: Optional[int] = None
+        try:
+            if kw.get("task_index") is not None:
+                task_index = int(kw.get("task_index"))
+        except (TypeError, ValueError):
+            task_index = None
+        if not sub_key:
+            sub_key = ("task-%d" % task_index) if task_index is not None else ""
+        if not sub_key or not run_id:
+            return
+        task_count: Optional[int] = None
+        try:
+            if kw.get("task_count") is not None:
+                task_count = int(kw.get("task_count"))
+        except (TypeError, ValueError):
+            task_count = None
+        goal = str(kw.get("goal") or kw.get("preview") or "")[:500]
+        now = time.time()
+        if event_type == SUBAGENT_SPAWN_REQUESTED:
+            status = "queued"
+        elif event_type == SUBAGENT_START:
+            status = "running"
+        else:
+            raw = str(kw.get("status") or "completed").lower()
+            status = raw if raw in ("completed", "failed", "interrupted") else "completed"
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                cur = self._conn.execute(
+                    "SELECT status, task_index, goal, started_at FROM run_subagents "
+                    "WHERE run_id = ? AND sub_key = ?", (run_id, sub_key))
+                existing = cur.fetchone()
+                rank_new = self._SUBAGENT_RANK.get(status, 0)
+                if existing is not None and self._SUBAGENT_RANK.get(str(existing[0] or ""), 0) > rank_new:
+                    self._conn.commit()
+                    return
+                started_at = float(existing[3]) if existing is not None and existing[3] is not None else None
+                if status == "running" and started_at is None:
+                    started_at = now
+                ended_at = now if rank_new >= 2 else None
+                duration = None
+                summary = ""
+                if rank_new >= 2:
+                    try:
+                        duration = float(kw.get("duration_seconds")) if kw.get("duration_seconds") is not None else None
+                    except (TypeError, ValueError):
+                        duration = None
+                    summary = str(kw.get("summary") or "")[:500]
+                self._conn.execute(
+                    "INSERT INTO run_subagents (run_id, sub_key, task_index, task_count, goal, status, "
+                    "started_at, ended_at, duration_s, summary, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(run_id, sub_key) DO UPDATE SET "
+                    "task_index = COALESCE(excluded.task_index, run_subagents.task_index), "
+                    "task_count = COALESCE(excluded.task_count, run_subagents.task_count), "
+                    "goal = CASE WHEN excluded.goal <> '' THEN excluded.goal ELSE run_subagents.goal END, "
+                    "status = excluded.status, "
+                    "started_at = COALESCE(excluded.started_at, run_subagents.started_at), "
+                    "ended_at = COALESCE(excluded.ended_at, run_subagents.ended_at), "
+                    "duration_s = COALESCE(excluded.duration_s, run_subagents.duration_s), "
+                    "summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE run_subagents.summary END, "
+                    "updated_at = excluded.updated_at",
+                    (run_id, sub_key, task_index, task_count, goal, status,
+                     started_at, ended_at, duration, summary, now),
+                )
+                # Cap difensivo: un run non può accumulare deleghe all'infinito.
+                self._conn.execute(
+                    "DELETE FROM run_subagents WHERE run_id = ? AND sub_key NOT IN ("
+                    "SELECT sub_key FROM run_subagents WHERE run_id = ? "
+                    "ORDER BY updated_at DESC LIMIT ?)", (run_id, run_id, self._SUBAGENT_MAX_ROWS))
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def list_subagents(self, run_id: str) -> list:
+        rows = self._read(
+            "SELECT sub_key, task_index, task_count, goal, status, started_at, ended_at, "
+            "duration_s, summary, updated_at FROM run_subagents WHERE run_id = ? "
+            "ORDER BY COALESCE(task_index, 0), COALESCE(started_at, updated_at)", (run_id,))
+        keys = ("subagent_id", "task_index", "task_count", "goal", "status",
+                "started_at", "ended_at", "duration_s", "summary", "updated_at")
+        return [dict(zip(keys, row)) for row in rows]
 
     def set_state(self, run_id: str, state: str, recovery_reason: str = "",
                   resumed_child: Optional[str] = None, cancel_origin: Optional[str] = None) -> None:

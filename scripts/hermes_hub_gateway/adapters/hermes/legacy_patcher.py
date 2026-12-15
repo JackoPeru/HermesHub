@@ -524,6 +524,8 @@ def _run_resume_loader_block() -> str:
         "                                 history_count=history_count)",
         '        elif event_type in ("subagent.start", "subagent.complete"):',
         "            store.record_subagent(run_id, event_type, preview or \"\")",
+        '        if event_type in ("subagent.spawn_requested", "subagent.start", "subagent.complete"):',
+        "            store.record_subagent_event(run_id, event_type, kwargs or {})",
         "    except Exception:",
         '        logger.debug("[run-resume] event hook failed", exc_info=True)',
         "",
@@ -12518,6 +12520,28 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         cache[run_id] = followups
         return web.json_response({"followups": followups})
 
+    async def _handle_run_subagents(self, request: "web.Request") -> "web.Response":
+        """Backfill del pannello deleghe: lo stato dichiarato dei subagent del run.
+
+        Legge la tabella run_subagents popolata dall'hook degli eventi live:
+        solo ciò che il gateway ha affermato. Nessuna riga = lista vuota
+        (fallimento onesto), mai stati inventati dal server.
+        """
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        run_id = str(request.match_info.get("run_id") or "")[:64]
+        if not run_id:
+            return web.json_response({"run_id": run_id, "subagents": []}, status=400)
+        rows: list = []
+        try:
+            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
+            if store is not None:
+                rows = store.list_subagents(run_id)
+        except Exception:
+            logger.debug("[hub] subagents backfill read failed", exc_info=True)
+        return web.json_response({"run_id": run_id, "subagents": rows})
+
     async def _handle_models(self, request: "web.Request") -> "web.Response":'''
         anchor = handlers_anchor
         text = text.replace(anchor, handlers, 1)
@@ -12535,6 +12559,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             ("GET", "/v1/hub/push-config", self._handle_hub_push_config),
             ("POST", "/v1/hub/jobs/notify", self._handle_hub_job_notify),
             ("GET", "/v1/runs/{run_id}/followups", self._handle_run_followups),
+            ("GET", "/v1/runs/{run_id}/subagents", self._handle_run_subagents),
         ])
         # HERMES_HUB_DEVICE_ROUTES_END'''
     routes_anchor = "        # HERMES_HUB_DYNAMIC_ROUTES_END"
@@ -12560,6 +12585,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
     ("push_config", ("GET", "/v1/hub/push-config")),
     ("job_notify", ("POST", "/v1/hub/jobs/notify")),
     ("run_followups", ("GET", "/v1/runs/{run_id}/followups")),
+    ("run_subagents", ("GET", "/v1/runs/{run_id}/subagents")),
 '''
             text = text.replace(cap_anchor, capabilities, 1)
             changes.append("device security capabilities")

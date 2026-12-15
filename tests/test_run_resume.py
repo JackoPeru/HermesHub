@@ -669,3 +669,59 @@ class PatchEmbeddingTests(unittest.TestCase):
         repached, changes = self.patcher._patch_runs_resume(refreshed)
         self.assertEqual(changes, [])
         self.assertEqual(repached, refreshed)
+
+
+class SubagentBackfillTests(unittest.TestCase):
+    """La tabella run_subagents registra solo ciò che gli eventi affermano."""
+
+    def test_full_lifecycle_queued_running_completed(self):
+        store, _ = make_store()
+        store.track_run("run_b1", "sess_b1", "goal", 1, {})
+        store.record_subagent_event("run_b1", "subagent.spawn_requested", {
+            "subagent_id": "sub_1", "task_index": 0, "task_count": 2, "goal": "fare X"})
+        rows = store.list_subagents("run_b1")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "queued")
+        self.assertEqual(rows[0]["goal"], "fare X")
+        store.record_subagent_event("run_b1", "subagent.start", {
+            "subagent_id": "sub_1", "task_index": 0, "goal": "fare X"})
+        rows = store.list_subagents("run_b1")
+        self.assertEqual(rows[0]["status"], "running")
+        self.assertIsNotNone(rows[0]["started_at"])
+        store.record_subagent_event("run_b1", "subagent.complete", {
+            "subagent_id": "sub_1", "status": "completed", "duration_seconds": 42.5,
+            "summary": "fatto"})
+        rows = store.list_subagents("run_b1")
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertAlmostEqual(rows[0]["duration_s"], 42.5)
+        self.assertEqual(rows[0]["summary"], "fatto")
+        # Il conteggio in-flight legacy non è toccato dalla tabella nuova.
+        self.assertEqual(json.loads(store.get("run_b1")["sub_inflight_json"]), [])
+
+    def test_replay_never_downgrades(self):
+        store, _ = make_store()
+        store.record_subagent_event("run_b2", "subagent.complete", {
+            "subagent_id": "sub_x", "status": "failed"})
+        store.record_subagent_event("run_b2", "subagent.start", {"subagent_id": "sub_x"})
+        store.record_subagent_event("run_b2", "subagent.spawn_requested", {"subagent_id": "sub_x"})
+        rows = store.list_subagents("run_b2")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "failed")
+
+    def test_fallback_key_without_subagent_id(self):
+        store, _ = make_store()
+        store.record_subagent_event("run_b3", "subagent.start", {"task_index": 1, "task_count": 2})
+        rows = store.list_subagents("run_b3")
+        self.assertEqual(rows[0]["subagent_id"], "task-1")
+
+    def test_unknown_event_and_empty_key_ignored(self):
+        store, _ = make_store()
+        store.record_subagent_event("run_b4", "tool.started", {"tool": "x"})
+        store.record_subagent_event("run_b4", "subagent.start", {})
+        self.assertEqual(store.list_subagents("run_b4"), [])
+
+    def test_row_cap_per_run(self):
+        store, _ = make_store()
+        for i in range(rr.ResumeStore._SUBAGENT_MAX_ROWS + 5):
+            store.record_subagent_event("run_b5", "subagent.start", {"subagent_id": "s%d" % i})
+        self.assertEqual(len(store.list_subagents("run_b5")), rr.ResumeStore._SUBAGENT_MAX_ROWS)

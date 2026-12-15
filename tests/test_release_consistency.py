@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.6.361"
-EXPECTED_ANDROID_VERSION_CODE = 361
+EXPECTED_VERSION = "0.6.362"
+EXPECTED_ANDROID_VERSION_CODE = 362
 
 
 def read(relative_path: str) -> str:
