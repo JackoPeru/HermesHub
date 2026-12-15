@@ -2,6 +2,10 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.361 - 2026-12-15
+
+- Patcher gateway: il run stream pubblico (`/v1/runs/{id}/events`) inoltra ora anche `subagent.spawn_requested`, non solo start/complete: un figlio di delegate_task in coda sulla pool saturata diventa visibile anche ai client chat (pannello "Deleghe" di HermesChat, come lo stack Subagent/Queued del desktop). Nessun campo nuovo: gli attributi sono già nella whitelist `_SUBAGENT_EVENT_KEYS`; applicazione soft: layout upstream senza l'ancora restano al comportamento precedente.
+
 ## 0.6.360 - 2026-12-14
 
 - Jarvis (app): riga "Caricamento modello" con fase reale (loading/releasing/ready/error), backend attivo, secondi trascorsi e messaggio d'errore; niente piu' attesa cieca.

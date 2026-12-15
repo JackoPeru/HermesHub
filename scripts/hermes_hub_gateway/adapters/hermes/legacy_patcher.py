@@ -666,6 +666,24 @@ _DETACH_RESPONSES_ABANDON_NEW = (
     '                await _abandon_agent_task(agent_ref, agent_task, "SSE client disconnected")\n'
     '                logger.info("SSE client disconnected; interrupted agent task %s", response_id)\n'
 )
+# Upstream later awaited the incomplete-snapshot persist (a cancel landing during
+# the terminal commit must not skip it). Same anchor semantics plus one await, so
+# both upstream shapes keep the detach gate.
+_DETACH_RESPONSES_ABANDON_OLD_AWAITED_PERSIST = (
+    "        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):\n"
+    "            await st.persist_incomplete_if_needed()\n"
+    '            await _abandon_agent_task(agent_ref, agent_task, "SSE client disconnected")\n'
+    '            logger.info("SSE client disconnected; interrupted agent task %s", response_id)\n'
+)
+_DETACH_RESPONSES_ABANDON_NEW_AWAITED_PERSIST = (
+    "        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):\n"
+    "            await st.persist_incomplete_if_needed()\n"
+    "            if await _hermes_hub_detach_requested(request):\n"
+    '                logger.info("SSE client disconnected; detached agent task %s continues", response_id)\n'
+    "            else:\n"
+    '                await _abandon_agent_task(agent_ref, agent_task, "SSE client disconnected")\n'
+    '                logger.info("SSE client disconnected; interrupted agent task %s", response_id)\n'
+)
 
 
 def _patch_detach_api_server(text: str) -> tuple[str, list[str]]:
@@ -700,13 +718,41 @@ def _patch_detach_openai_routes(text: str) -> tuple[str, list[str]]:
         return text, []
     if text.count(_DETACH_CHAT_ABANDON_OLD) != 1:
         raise PatchError("detach chat abandon anchor not found or ambiguous")
-    if text.count(_DETACH_RESPONSES_ABANDON_OLD) != 1:
-        raise PatchError("detach responses abandon anchor not found or ambiguous")
+    responses_old, responses_new = _DETACH_RESPONSES_ABANDON_OLD, _DETACH_RESPONSES_ABANDON_NEW
+    if text.count(responses_old) != 1:
+        # Upstream awaited the incomplete-snapshot persist: same block, one
+        # await more. Prefer the exact old shape, fall back to the awaited one.
+        if text.count(_DETACH_RESPONSES_ABANDON_OLD_AWAITED_PERSIST) == 1:
+            responses_old = _DETACH_RESPONSES_ABANDON_OLD_AWAITED_PERSIST
+            responses_new = _DETACH_RESPONSES_ABANDON_NEW_AWAITED_PERSIST
+        else:
+            raise PatchError("detach responses abandon anchor not found or ambiguous")
     patched = text.replace(_DETACH_CHAT_ABANDON_OLD, _DETACH_CHAT_ABANDON_NEW, 1)
-    patched = patched.replace(_DETACH_RESPONSES_ABANDON_OLD, _DETACH_RESPONSES_ABANDON_NEW, 1)
+    patched = patched.replace(responses_old, responses_new, 1)
     block = "\n\n" + _DETACH_BEGIN + "\n" + _DETACH_ROUTES_HELPER + _DETACH_END + "\n"
     patched = patched.rstrip("\n") + block
     return patched, ["openai routes continue-on-disconnect"]
+
+
+# Upstream's public run stream forwards only start/complete: a child queued on a
+# saturated pool emits NOTHING, so chat clients cannot show the "queued" count the
+# Desktop panel has (spawn_requested carries the same subagent_id/goal/task_index/
+# task_count fields through _SUBAGENT_EVENT_KEYS already). Soft-apply: layouts
+# without the anchor simply keep upstream behavior (visual-only feature).
+_RUNS_SUBAGENT_FORWARD_ANCHOR = '        elif event_type in {"subagent.start", "subagent.complete"}:'
+_RUNS_SUBAGENT_FORWARD_WIDE = (
+    '        elif event_type in {"subagent.start", "subagent.complete", "subagent.spawn_requested"}:'
+)
+
+
+def _apply_runs_subagent_forward(patched: str) -> tuple[str, list[str]]:
+    if _RUNS_SUBAGENT_FORWARD_WIDE in patched:
+        return patched, []
+    if patched.count(_RUNS_SUBAGENT_FORWARD_ANCHOR) != 1:
+        return patched, []
+    return patched.replace(_RUNS_SUBAGENT_FORWARD_ANCHOR, _RUNS_SUBAGENT_FORWARD_WIDE, 1), [
+        "runs subagent-spawn forward"
+    ]
 
 
 def _patch_runs_resume(runs_original: str) -> tuple[str, list[str]]:
@@ -716,6 +762,7 @@ def _patch_runs_resume(runs_original: str) -> tuple[str, list[str]]:
     block is already present but stale, only the block is refreshed; hooks
     are always ensured idempotently afterwards.
     """
+    runs_original, forward_changes = _apply_runs_subagent_forward(runs_original)
     rebuilt = _run_resume_loader_block()
     if _RUN_RESUME_BEGIN in runs_original:
         block_pattern = re.compile(
@@ -727,13 +774,13 @@ def _patch_runs_resume(runs_original: str) -> tuple[str, list[str]]:
             raise PatchError("run resume markers are unbalanced; refusing to patch")
         if match.group(0) == rebuilt:
             patched, hook_changes = _apply_runs_resume_hooks(runs_original)
-            return patched, hook_changes
+            return patched, forward_changes + hook_changes
         refreshed = runs_original[:match.start()] + rebuilt + runs_original[match.end():]
         refreshed, hook_changes = _apply_runs_resume_hooks(refreshed)
-        return refreshed, ["run resume engine refreshed"] + hook_changes
+        return refreshed, forward_changes + ["run resume engine refreshed"] + hook_changes
     patched = runs_original.rstrip("\n") + "\n\n" + rebuilt + "\n"
     patched, hook_changes = _apply_runs_resume_hooks(patched)
-    return patched, hook_changes
+    return patched, forward_changes + hook_changes
 
 
 def _run_resume_engine_source() -> str:
@@ -9545,6 +9592,31 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
                 '            if any(secrets_match(token, api_key) for api_key in accepted_api_keys):\n',
                 "profile-aware auth compare aliases v3",
             )
+        elif (
+            '        expected_key = self._expected_api_key()\n'
+            '        if not expected_key:\n' in text
+            and '        if secrets_match(bearer_token(request.headers.get("Authorization", "")), expected_key):\n' in text
+        ):
+            # Upstream auth refactor (bearer_token helper): accept Hub key
+            # aliases on the default listener; named profiles keep their own key.
+            text, _ = _replace_once(
+                text,
+                '        expected_key = self._expected_api_key()\n',
+                '        expected_key = self._expected_api_key()\n'
+                '        # HERMES_HUB_AUTH_KEY_ALIASES_V4\n'
+                '        _hub_accepted_keys = (\n'
+                '            [expected_key] if (profile and profile != "default") and expected_key\n'
+                '            else _hermes_hub_api_keys(expected_key)\n'
+                '        )\n',
+                "profile-aware auth aliases v4",
+            )
+            text, _ = _replace_once(
+                text,
+                '        if secrets_match(bearer_token(request.headers.get("Authorization", "")), expected_key):\n',
+                '        _hub_token = bearer_token(request.headers.get("Authorization", ""))\n'
+                '        if any(secrets_match(_hub_token, _k) for _k in _hub_accepted_keys):\n',
+                "profile-aware auth compare aliases v4",
+            )
         else:
             raise PatchError("Patch anchor not found: auth accept hermes hub key aliases")
         changes.append("auth accept hermes hub key aliases")
@@ -9590,7 +9662,31 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
 
     if "allow_client_system_prompt = not _is_hermes_hub_request(request, body)" not in text:
         if openai_routes_text is not None:
-            if "system_prompt, conversation_messages, messages_err = _parse_chat_messages(messages)" in text:
+            hub_gate_new_style = (
+                "        if _is_hermes_hub_request(request, body):\n"
+                "            system_prompt = _hermes_hub_project_system_prompt(body)\n"
+            )
+            if "system_prompt, conversation_messages, messages_err = _parse_chat_messages(messages, allow_audio=True)" in text:
+                # Upstream v5: il parser condiviso di chat/completions prende
+                # allow_audio keyword-only. Il gate resta al call site della
+                # routes mixin (api_server_openai_routes.py): same behavior as
+                # the plain-args variant below — the hub project prompt fully
+                # replaces the client system prompt, so the client system
+                # messages never reach conversation_messages and no second
+                # replace is needed.
+                if hub_gate_new_style not in text:
+                    _parse_call_audio_aware = (
+                        "        system_prompt, conversation_messages, messages_err = "
+                        "_parse_chat_messages(messages, allow_audio=True)\n"
+                    )
+                    text, _ = _replace_once(
+                        text,
+                        _parse_call_audio_aware,
+                        _parse_call_audio_aware + hub_gate_new_style,
+                        "chat completions hermes hub system gate",
+                    )
+                    changes.append("chat completions hermes hub system gate")
+            elif "system_prompt, conversation_messages, messages_err = _parse_chat_messages(messages)" in text:
                 # Newest upstream: parsing estratto in _parse_chat_messages
                 # (senza scope request/body). Il gate vive al call site e
                 # sostituisce interamente il system prompt client con quello

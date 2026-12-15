@@ -68,5 +68,35 @@ class RunsResumePatchVariantsTests(unittest.TestCase):
         self._assert_hooks(MODERN_CALLBACK)
 
 
+SUBAGENT_ELSE = '        elif event_type in {"subagent.start", "subagent.complete"}:\n'
+SUBAGENT_ELSE_WIDE = '        elif event_type in {"subagent.start", "subagent.complete", "subagent.spawn_requested"}:\n'
+
+
+class RunsSubagentForwardTests(unittest.TestCase):
+    """Il run stream pubblico deve portare anche subagent.spawn_requested: senza
+    quel frame un figlio in coda sulla pool è invisibile ai client chat."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patcher = load_patcher()
+
+    def test_widens_forwarded_set(self):
+        src = "class Runs:\n    def cb():\n" + SUBAGENT_ELSE + "            _push(None)\n"
+        patched, changes = self.patcher._apply_runs_subagent_forward(src)
+        self.assertIn("runs subagent-spawn forward", changes)
+        self.assertIn(SUBAGENT_ELSE_WIDE, patched)
+        self.assertNotIn(SUBAGENT_ELSE, patched)
+        # idempotente: una seconda passata non tocca nulla
+        again, changes2 = self.patcher._apply_runs_subagent_forward(patched)
+        self.assertEqual(patched, again)
+        self.assertEqual([], changes2)
+
+    def test_missing_anchor_is_tolerated(self):
+        src = "class Runs:\n    def cb():\n        pass\n"
+        patched, changes = self.patcher._apply_runs_subagent_forward(src)
+        self.assertEqual(src, patched)
+        self.assertEqual([], changes)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,8 @@
-Hermes Hub 0.6.360 (Jarvis: stato del modello visibile + microfono di riserva)
+Hermes Hub 0.6.361 (Deleghe visibili anche ai client chat)
 
-- Jarvis ora mostra lo stato reale del modello: fase (caricamento/pronto/errore), backend attivo (Qwen4 o modello precedente), secondi trascorsi e motivo dell'errore. L'attesa cieca "attendere" non esiste piu'.
-- Gli eventi gateway model.loading / model.ready / model.failed alimentano la schermata; fallback: polling della sessione ogni 4 secondi finche' il modello non e' pronto o fallisce.
-- Manager: prima di dichiarare un backend "gia' attivo" viene verificata la vitalita' reale dell'engine; un engine in crash-loop viene riavviato invece di restare dichiarato pronto.
-- Microfono: se l'input Bluetooth (HFP degli occhiali) e' muto o non inizializzabile, la registrazione ripiega subito sul microfono del telefono nello stesso tentativo, senza bloccare la conversazione.
-- Patcher gateway: i blocchi Jarvis si riapplicano davvero (marker portato a V2); rehub-patch.sh eseguibile.
+- Patcher gateway: il run stream pubblico (/v1/runs/{id}/events) inoltra ora anche subagent.spawn_requested, non solo start/complete. Un figlio di delegate_task che attende sulla pool saturata diventa visibile anche a chi non e' il desktop: HermesChat mostra il pannello "Deleghe" con le righe in coda, in esecuzione (cronometro live) e concluse (durata dichiarata).
+- Nessun campo nuovo sul filo: goal/task_index/task_count/subagent_id sono gia' nella whitelist _SUBAGENT_EVENT_KEYS di upstream; la regola e' soft (layout senza ancora restano al comportamento precedente) e idempotente.
+- Client HermesChat (app separata, feed proprio): parseSseData legge i frame subagent.*, il reducer mantiene la macchina a stati queued -> running -> done/failed/interrupted con chiave subagent_id (fallback task_index) e la azzera a fine turno; 8 test JVM sulla forma reale dei frame.
+- Docs di release allineate a 0.6.361.
 
-Asset: HermesHub-0.6.360-android.apk (Android, versionCode 360), NemoclawChat.Windows_0.6.360.0_x64.msix (x64) e HermesHub-0.6.360-linux-gateway.tar.gz (gateway server), ognuno con il sidecar .sha256 nella release.
+Asset: HermesHub-0.6.361-linux-gateway.tar.gz (gateway server) con sidecar .sha256 nella release. App Hub Android/Windows non ricostruite: nessun cambiamento lato app in questa release.
