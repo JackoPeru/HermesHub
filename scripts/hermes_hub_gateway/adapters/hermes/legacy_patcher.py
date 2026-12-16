@@ -11603,6 +11603,28 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(phone_changes)
     text, botchat_changes = _patch_bot_chat_discovery_v1(text)
     changes.extend(botchat_changes)
+    # Gli handler media generati confrontano i token con hmac.compare_digest, ma
+    # l'upstream non importa hmac: senza questo passo il modulo patchato va a
+    # NameError (500 su ogni /v1/media) dopo ogni upgrade. Regola idempotente:
+    # anchor preferito dopo l'import hashlib (ordine alfabetico), mai prima di
+    # ``from __future__``.
+    if "hmac.compare_digest" in text and not re.search(r"^import hmac$", text, re.MULTILINE):
+        if "import hashlib\n" in text:
+            text = text.replace("import hashlib\n", "import hashlib\nimport hmac\n", 1)
+        elif "import json\n" in text:
+            text = text.replace("import json\n", "import hmac\nimport json\n", 1)
+        elif "import os\n" in text:
+            text = text.replace("import os\n", "import hmac\nimport os\n", 1)
+        elif "from __future__ import annotations\n" in text:
+            text = text.replace(
+                "from __future__ import annotations\n",
+                "from __future__ import annotations\n\nimport hmac\n",
+                1,
+            )
+        else:
+            text = "import hmac\n" + text
+        changes.append("hmac import for hub media token compare")
+
     return text, openai_routes_text, changes
 
 

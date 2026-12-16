@@ -265,6 +265,24 @@ class GeneratedMediaAuthTests(unittest.TestCase):
         self.assertEqual(self.generated, patched_again)
         compile(patched_again, "<already-patched-gateway>", "exec")
 
+    def test_generated_module_imports_hmac_used_by_media_auth(self):
+        # Reale regression 2026-12-16: NameError: name 'hmac' is not defined in
+        # _handle_hub_media -> 500 su OGNI /v1/media dopo un upgrade del gateway.
+        # L'esecuzione nei test inietta hmac nel namespace, quindi SOLO il
+        # modulo generato deve dimostrare l'import a livello di modulo.
+        self.assertRegex(self.generated, r"(?m)^import hmac$")
+
+    def test_upgrade_path_reinserts_missing_hmac_import_once(self):
+        # Percorso upgrade: output giá patchato ma senza import (upstream ha
+        # rigenerato la testata) -> la regola lo reinserisce esattamente una
+        # volta, byte-identico al pulito.
+        stripped = re.sub(r"(?m)^import hmac\n", "", self.generated, count=1)
+        self.assertNotRegex(stripped, r"(?m)^import hmac$")
+        again, changes = _patch_text(stripped)
+        self.assertEqual(1, len(re.findall(r"(?m)^import hmac$", again)))
+        self.assertEqual(self.generated, again)
+        self.assertIn("hmac import for hub media token compare", changes)
+
 
 PATCHER_SOURCE_PATH = ROOT / "scripts" / "hermes_hub_gateway" / "adapters" / "hermes" / "legacy_patcher.py"
 

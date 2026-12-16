@@ -19,14 +19,13 @@ Due contratti, testati offline (niente HTTP, niente gateway):
 """
 
 import asyncio
+import sys
 import types
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "tests/fixtures/hermes-agent-0a62610f1-api_server.py"
-
-import sys
 
 sys.path.insert(0, str(REPO / "scripts"))
 from hermes_hub_gateway.adapters.hermes import legacy_patcher as lp  # noqa: E402
