@@ -33,6 +33,12 @@ class GatewayPatchPlan:
     helper_target: Path | None = None
     helper_patched: str | None = None
     helper_changes: tuple[str, ...] = ()
+    # A Hub feature may own a module of its own next to api_server.py. It is
+    # generated from the same template that patches the adapter, so it ships in
+    # the same transaction (and a fresh checkout gets it on the first apply).
+    module_target: Path | None = None
+    module_text: str | None = None
+    module_changed: bool = False
 
     @property
     def actionable_helper_changes(self) -> tuple[str, ...]:
@@ -42,9 +48,21 @@ class GatewayPatchPlan:
             if not change.endswith("not found; raw llama progress passthrough skipped")
         )
 
+    @property
+    def actionable_module_changes(self) -> tuple[str, ...]:
+        if not self.module_changed or self.module_target is None:
+            return ()
+        return (f"hub module {self.module_target.name}",)
+
 
 def build_patch_plan(target: Path, helper_target: Path | None = None) -> GatewayPatchPlan:
     original = target.read_text(encoding="utf-8")
+    module_target = legacy_patcher._find_botchat_module_target(target)
+    module_text = legacy_patcher._botchat_module_text()
+    module_original = (
+        module_target.read_text(encoding="utf-8") if module_target.is_file() else None
+    )
+    module_changed = module_text != module_original
     route_target = legacy_patcher._find_openai_routes_target(target)
     route_original = route_target.read_text(encoding="utf-8") if route_target is not None else None
     runs_target = legacy_patcher._find_runs_module_target(target)
@@ -103,6 +121,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
             detach_changes=detach_changes,
             detach_routes_changes=detach_routes_changes,
             helper_changes=("agent chat_completion_helpers.py not found; raw llama progress passthrough skipped",),
+            module_target=module_target,
+            module_text=module_text,
+            module_changed=module_changed,
         )
 
     helper_original = resolved_helper.read_text(encoding="utf-8")
@@ -128,6 +149,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
         helper_target=resolved_helper,
         helper_patched=helper_patched,
         helper_changes=tuple(helper_changes),
+        module_target=module_target,
+        module_text=module_text,
+        module_changed=module_changed,
     )
 
 
@@ -141,9 +165,12 @@ def _actionable_detach_changes(plan: GatewayPatchPlan) -> tuple[str, ...]:
 
 
 def _print_check(plan: GatewayPatchPlan) -> None:
-    state = "already patched" if not plan.changes and not plan.actionable_helper_changes else "patchable"
+    pending = bool(plan.changes or plan.actionable_helper_changes or plan.actionable_module_changes)
+    state = "already patched" if not pending else "patchable"
     print(f"Hermes native gateway patch {state}: {plan.target}")
     for change in plan.changes:
+        print(f"- {change}")
+    for change in plan.actionable_module_changes:
         print(f"- {change}")
     if plan.helper_target is not None:
         print(f"Hermes Agent stream helper: {plan.helper_target}")
@@ -177,15 +204,19 @@ def run_patcher(argv: list[str] | None = None) -> int:
         if not change.endswith("persistent resume patch skipped")
     )
     actionable_detach_changes = _actionable_detach_changes(plan)
+    actionable_module_changes = plan.actionable_module_changes
     if args.check:
         _print_check(plan)
         # Exit status drives rehub-patch.sh: 0 = already patched (skip),
         # 1 = changes pending (apply), anything else = error.
-        if plan.changes or plan.actionable_helper_changes or actionable_resume_changes or actionable_detach_changes:
+        if (plan.changes or plan.actionable_helper_changes or actionable_resume_changes
+                or actionable_detach_changes or actionable_module_changes):
             return 1
         return 0
 
-    if not plan.target_changed and not plan.route_changed and not plan.actionable_helper_changes and not actionable_resume_changes and not actionable_detach_changes:
+    if (not plan.target_changed and not plan.route_changed and not plan.actionable_helper_changes
+            and not actionable_resume_changes and not actionable_detach_changes
+            and not actionable_module_changes):
         print(f"Hermes native gateway already patched: {plan.target}")
         if plan.route_target is not None:
             print(f"Hermes OpenAI route module already patched: {plan.route_target}")
@@ -204,7 +235,17 @@ def run_patcher(argv: list[str] | None = None) -> int:
         updates.append((plan.helper_target, plan.helper_patched))
     if plan.runs_target is not None and actionable_resume_changes and plan.runs_resume_patched is not None:
         updates.append((plan.runs_target, plan.runs_resume_patched))
+    module_created = bool(
+        plan.module_target is not None and actionable_module_changes
+        and not plan.module_target.is_file())
+    if plan.module_target is not None and plan.module_changed and plan.module_text is not None:
+        # The module belongs to the feature's template, not to the operator: it
+        # is regenerated exactly like a marker-bounded block, so an agent update
+        # that deletes it on disk gets it back on the next patch pass.
+        updates.append((plan.module_target, plan.module_text))
     backups = legacy_patcher._write_compiled_transaction(updates)
+    if plan.module_target is not None and actionable_module_changes:
+        print(f"{'Created' if module_created else 'Updated'} Hub module: {plan.module_target}")
 
     if plan.target_changed:
         print(f"Hermes native gateway patched: {plan.target}")

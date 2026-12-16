@@ -1346,6 +1346,8 @@ def _write_compiled_transaction(updates: list[tuple[Path, str]]) -> dict[Path, P
 
     Python cannot atomically exchange multiple files, so a failure after the
     first os.replace is recovered from durable sibling backups before raising.
+    A target may not exist yet (a Hub module created by its own rule): there is
+    nothing to back up, and a rollback removes the file instead of restoring one.
     """
     if not updates:
         return {}
@@ -1353,18 +1355,24 @@ def _write_compiled_transaction(updates: list[tuple[Path, str]]) -> dict[Path, P
     stamp = f"{int(time.time())}-{os.getpid()}-{time.time_ns()}"
     prepared: dict[Path, Path] = {}
     backups: dict[Path, Path] = {}
+    created: set[Path] = set()
     bytecode: list[Path] = []
     try:
         for target, content in updates:
+            if not target.is_file():
+                created.add(target)  # creato da questa chiamata: un rollback lo rimuove
             temporary = target.with_name(f".{target.name}.hermes-native-{stamp}.tmp")
             compiled = temporary.with_suffix(temporary.suffix + ".pyc")
             temporary.write_text(content, encoding="utf-8", newline="")
-            os.chmod(temporary, target.stat().st_mode & 0o777)
+            if target.is_file():
+                os.chmod(temporary, target.stat().st_mode & 0o777)
             py_compile.compile(str(temporary), cfile=str(compiled), doraise=True)
             prepared[target] = temporary
             bytecode.append(compiled)
 
         for target, _ in updates:
+            if not target.is_file():
+                continue  # file nuovo: non c'e' nulla da conservare
             backup = target.with_suffix(target.suffix + f".bak-hermes-native-{stamp}")
             shutil.copy2(target, backup)
             backups[target] = backup
@@ -1373,6 +1381,13 @@ def _write_compiled_transaction(updates: list[tuple[Path, str]]) -> dict[Path, P
             os.replace(prepared[target], target)
         return backups
     except Exception:
+        for target, _ in updates:
+            if target not in created:
+                continue  # non esisteva prima: l'ha creato questa chiamata
+            try:
+                target.unlink(missing_ok=True)
+            except Exception as recovery_error:
+                print(f"CRITICAL: failed to remove {target}: {recovery_error}", file=sys.stderr)
         for target, backup in reversed(list(backups.items())):
             try:
                 recovery = target.with_name(f".{target.name}.hermes-recovery-{stamp}.tmp")
@@ -5224,6 +5239,7 @@ def _patch_modern_capability_endpoints(text: str) -> tuple[str, bool]:
     ("hub_wellbeing", ("GET/PUT/DELETE", "/v1/hub/wellbeing")),
     ("hub_bot_groups", ("GET/POST/DELETE", "/v1/hub/bot-groups")),
     ("hub_sync", ("GET", "/v1/hub/sync?since=revision")),
+    ("bot_chat", ("GET", "/v1/hub/bot_chat")),
     # HERMES_HUB_CAPABILITY_ENDPOINTS_V1_END'''
     if _HUB_CAPABILITY_ENDPOINTS_BEGIN in text:
         start = text.index(_HUB_CAPABILITY_ENDPOINTS_BEGIN)
@@ -11585,6 +11601,8 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(device_changes)
     text, phone_changes = _patch_phone_control_v1(text)
     changes.extend(phone_changes)
+    text, botchat_changes = _patch_bot_chat_discovery_v1(text)
+    changes.extend(botchat_changes)
     return text, openai_routes_text, changes
 
 
@@ -12680,6 +12698,258 @@ def _patch_shadow_sessions_v1(text: str) -> tuple[str, list[str]]:
                     + text[eol + 1 :]
                 )
                 changes.append("shadow sessions import on Hub pull")
+    return text, changes
+
+
+# ---------------------------------------------------------------------------
+# Discovery hub della sessione canonica "Bot Chat" (GET /v1/hub/bot_chat)
+# ---------------------------------------------------------------------------
+# Il corpo vive in un modulo proprio, gateway/platforms/hermes_hub_botchat.py,
+# generato qui e scritto dal bootstrap nello stesso transaction degli altri
+# target. In api_server.py restano solo la delega e la riga di tabella, in
+# blocchi a marcatori RIGENERATI a ogni passata: i blocchi insert-one-shot
+# (l'handler grande, la tabella capability) non si rigenerano su un file gia'
+# patchato, e una rotta aggiunta li' muore al primo upgrade del gateway
+# (regressione reale su 0.6.362: route presenti, handler assente, adapter che
+# crasha su AttributeError e API server che non si alza).
+BOTCHAT_MODULE_NAME = "hermes_hub_botchat.py"
+BOTCHAT_MODULE_MARKER = "# HERMES_HUB_BOTCHAT_V1"
+_BOTCHAT_HANDLER_BEGIN = "    # HERMES_HUB_BOTCHAT_HANDLER_BEGIN"
+_BOTCHAT_HANDLER_END = "    # HERMES_HUB_BOTCHAT_HANDLER_END"
+_BOTCHAT_ROUTES_BEGIN = "        # HERMES_HUB_BOTCHAT_ROUTES_BEGIN"
+_BOTCHAT_ROUTES_END = "        # HERMES_HUB_BOTCHAT_ROUTES_END"
+
+# L'ancora della delega e' la tabella route: la rotta le sta subito sopra. Le
+# varianti sono le firme che upstream ha usato nel tempo; la prima presente
+# esattamente una volta vince. Se non c'e' nessuna ancora la regola fallisce
+# chiusa: una riga di tabella senza handler e' un AttributeError su avvio, non
+# un degrado silenzioso (e' la regressione reale vista su 0.6.362).
+_BOTCHAT_HANDLER_ANCHORS = (
+    "    def _http_route_table(self) -> list[tuple]:",
+    "    def _http_route_table(self) -> List[tuple]:",
+    '    async def _handle_models(self, request: "web.Request") -> "web.Response":',
+    "    async def _handle_models(self, request: web.Request) -> web.Response:",
+)
+# Il blocco route va agganciato dopo l'ultima regione hub dei route: sono
+# marcatori generati dal patcher, quindi su un file patched (o su una passata
+# dove la regola device e' gia' corsa) il primo esiste gia'. Un layout legacy
+# senza nessuna regione hub non riceve la superficie hub per niente: come le
+# regole device/phone si salta in silenzio, per non registrare una rotta che
+# nessuno puo' servire.
+_BOTCHAT_ROUTES_HOST_ANCHORS = (
+    "        # HERMES_HUB_DEVICE_ROUTES_END",
+    "        # HERMES_HUB_PHONE_ROUTES_END",
+    "        # HERMES_HUB_DYNAMIC_ROUTES_END",
+)
+
+
+def _find_botchat_module_target(api_server_path: Path) -> Path:
+    """Il modulo hub accanto ad api_server.py (esiste solo dopo la prima apply)."""
+    return api_server_path.with_name(BOTCHAT_MODULE_NAME)
+
+
+def _botchat_module_text() -> str:
+    """Sorgente completa del modulo discovery; il marker in testa e' contrattuale."""
+    return r'''# HERMES_HUB_BOTCHAT_V1
+"""Discovery of this profile's canonical "Bot Chat" session (Hermes Hub addition).
+
+``GET /v1/hub/bot_chat`` answers ``{"session_id": <id>, "title": "Bot Chat"}`` for the
+ONE session carrying the canonical title of the request's profile. That row is
+``hidden=1`` in the sessions store: it never appears in ``GET /api/sessions``, while
+``GET /api/sessions/{id}``, ``/messages`` and ``chat/stream`` answer on it normally and
+every ``deliver: bot-chat`` notice lands in it. A client that wants the persistent
+assistant lane resolves the id here instead of hardcoding it.
+
+The lookup is the store's own canonical one: ``sessions.get_by_title`` with
+``persistence.conversation.sessions.CANONICAL_BOT_CHAT_TITLE``. No hand-rolled SQL and no
+local copy of the title: the store is what decides that a deliberately archived canonical
+row reads as absent while an auto-archived one does not.
+
+Answers ``(status, payload)`` pairs; building the HTTP response stays in the adapter's
+thin delegation, so this module is importable and testable without a listener.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+logger = logging.getLogger(__name__)
+
+BOT_CHAT_ABSENT = {"error": "bot_chat_absent"}
+STORE_UNAVAILABLE = {"error": "session_store_unavailable"}
+DISCOVERY_FAILED = {"error": "bot_chat_discovery_failed"}
+
+
+def canonical_bot_chat_title() -> str:
+    """The canonical title, taken from the persistence contract (never a local copy)."""
+    from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
+
+    return CANONICAL_BOT_CHAT_TITLE
+
+
+def _row_session_id(row) -> str:
+    """The row's id, tolerant to the record object and to a plain dict."""
+    if isinstance(row, dict):
+        raw = row.get("session_id") or row.get("id")
+    else:
+        raw = getattr(row, "session_id", None) or getattr(row, "id", None)
+    return str(raw or "").strip()
+
+
+def resolve_bot_chat(sessions):
+    """``{"session_id", "title"}`` for the canonical Bot Chat, else None.
+
+    ``sessions`` is the persistence store's sessions interface; only
+    ``get_by_title`` is called, so the store keeps its own canonical semantics
+    (archived-and-deliberate reads as absent, hidden rows are found).
+    """
+    if sessions is None:
+        return None
+    try:
+        title = canonical_bot_chat_title()
+    except Exception:
+        logger.debug("[hub] canonical Bot Chat title constant unavailable", exc_info=True)
+        return None
+    if not title:
+        return None
+    try:
+        row = sessions.get_by_title(title)
+    except Exception:
+        logger.debug("[hub] canonical Bot Chat lookup failed", exc_info=True)
+        return None
+    if row is None:
+        return None
+    session_id = _row_session_id(row)
+    if not session_id:
+        logger.debug("[hub] canonical Bot Chat row carries no session id")
+        return None
+    return {"session_id": session_id, "title": title}
+
+
+async def bot_chat_result(adapter, run_blocking=None):
+    """``(status, payload)`` for GET /v1/hub/bot_chat on the request's profile scope.
+
+    The adapter answers the store of the ACTIVE profile home (the runtime scope
+    redirects the Hermes home per profile), so ``/p/<profile>/v1/hub/bot_chat``
+    resolves that profile's canonical chat, never the owner's. A store that is
+    simply not there is 503, not a fabricated 404: "no session" and "no store"
+    are different facts and the client must be able to tell them.
+    """
+    try:
+        store = adapter._store_beside(await adapter._ensure_store_async())
+    except Exception:
+        logger.debug("[hub] bot_chat store resolution failed", exc_info=True)
+        return 503, dict(STORE_UNAVAILABLE)
+    if store is None:
+        return 503, dict(STORE_UNAVAILABLE)
+    call = (lambda fn: asyncio.to_thread(fn)) if run_blocking is None else run_blocking
+    try:
+        found = await call(lambda: resolve_bot_chat(getattr(store, "sessions", None)))
+    except Exception:
+        logger.debug("[hub] bot_chat discovery failed", exc_info=True)
+        return 500, dict(DISCOVERY_FAILED)
+    if found is None:
+        return 404, dict(BOT_CHAT_ABSENT)
+    return 200, found
+'''
+
+
+def _botchat_handler_block() -> str:
+    return (
+        _BOTCHAT_HANDLER_BEGIN + "\n"
+        '''    async def _handle_hub_bot_chat(self, request: "web.Request") -> "web.Response":
+        """GET /v1/hub/bot_chat: la sessione canonica 'Bot Chat' del profilo.
+
+        Tutta la logica e' nel modulo gateway/platforms/hermes_hub_botchat.py; qui
+        resta solo l'auth, la chiamata off-loop (il read su state.db non deve
+        parcheggiare l'event loop, stessa ragione del rescue in _handle_list_sessions)
+        e la costruzione della risposta.
+        """
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        try:
+            from gateway.platforms import hermes_hub_botchat as _hub_botchat
+
+            status, payload = await _hub_botchat.bot_chat_result(
+                self, run_blocking=lambda fn: _api_drain.drain_gate(self).to_thread(fn))
+        except Exception:
+            logger.debug("[hub] bot_chat discovery failed", exc_info=True)
+            return web.json_response({"error": "bot_chat_discovery_failed"}, status=500)
+        return web.json_response(payload, status=status)
+
+''' + _BOTCHAT_HANDLER_END
+    )
+
+
+def _botchat_routes_block() -> str:
+    return (
+        _BOTCHAT_ROUTES_BEGIN + "\n"
+        '        routes.append(("GET", "/v1/hub/bot_chat", self._handle_hub_bot_chat))\n'
+        + _BOTCHAT_ROUTES_END
+    )
+
+
+def _resolve_single_anchor(text: str, candidates: tuple[str, ...]) -> "str | None":
+    """La prima ancora presente esattamente una volta (varianti di firme migrate)."""
+    for candidate in candidates:
+        if text.count(candidate) == 1:
+            return candidate
+    return None
+
+
+def _patch_bot_chat_discovery_v1(text: str) -> tuple[str, list[str]]:
+    """Rotta di discovery hub per la lane continua del bot: GET /v1/hub/bot_chat.
+
+    Regola dedicata e idempotente per costruzione: delega e rotta vivono in due
+    blocchi a marcatori rigenerati a ogni passata, quindi un file patchato da una
+    release precedente riceve comunque il pezzo che gli manca (e' esattamente lo
+    stato che ha rotto l'avvio su 0.6.362: route presenti, handler assente).
+    Handler e rotta entrano sempre insieme o per niente: senza una regione di
+    route hub si salta (layout senza superficie hub), con le route ma senza
+    ancora per la delega si alza PatchError perche' la riga in tabella senza
+    handler e' un AttributeError su avvio del platform API.
+    """
+    changes: list[str] = []
+
+    host = _resolve_single_anchor(text, _BOTCHAT_ROUTES_HOST_ANCHORS)
+    if host is None:
+        if _BOTCHAT_ROUTES_BEGIN in text or _BOTCHAT_HANDLER_BEGIN in text:
+            raise PatchError("Hermes Hub bot chat discovery block has no route host")
+        return text, changes
+
+    handler_anchor = None
+    if _BOTCHAT_HANDLER_BEGIN not in text:
+        handler_anchor = _resolve_single_anchor(text, _BOTCHAT_HANDLER_ANCHORS)
+        if handler_anchor is None:
+            raise PatchError("Patch anchor not found: bot chat discovery handler host")
+
+    text, handler_changed = _upsert_versioned_block(
+        text,
+        begin=_BOTCHAT_HANDLER_BEGIN,
+        end=_BOTCHAT_HANDLER_END,
+        block=_botchat_handler_block(),
+        anchor=handler_anchor or _BOTCHAT_HANDLER_ANCHORS[0],
+        label="Hermes Hub bot chat discovery handler",
+    )
+    if handler_changed:
+        changes.append("bot chat discovery handler")
+
+    if _BOTCHAT_ROUTES_BEGIN in text:
+        text, routes_changed = _upsert_versioned_block(
+            text,
+            begin=_BOTCHAT_ROUTES_BEGIN,
+            end=_BOTCHAT_ROUTES_END,
+            block=_botchat_routes_block(),
+            anchor=host,
+            label="Hermes Hub bot chat discovery routes",
+        )
+    else:
+        text = text.replace(host, host + "\n" + _botchat_routes_block(), 1)
+        routes_changed = True
+    if routes_changed:
+        changes.append("bot chat discovery route")
     return text, changes
 
 
