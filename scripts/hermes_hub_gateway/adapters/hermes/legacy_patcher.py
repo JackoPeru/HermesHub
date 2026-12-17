@@ -13423,6 +13423,32 @@ def _patch_agent_runtime_and_correlation_v1(text: str) -> tuple[str, list[str]]:
 
     if _CORRELATION_RUNTIME_MARKER not in text:
         runtime = r'''# HERMES_HUB_CORRELATION_RUNTIME_V1
+# HERMES_HUB_CORRELATION_SYSPATH_V1 (2026-12-17): the isolated (-I) launcher
+# ignores the unit's PYTHONPATH, so the startup path must resolve the packaged
+# Hub root itself before its first hub import — same resolution order as
+# _hermes_hub_gateway_runtime_store() below, kept as a standalone helper so no
+# store/side effects run at listener startup.
+def _hermes_hub_gateway_ensure_syspath() -> None:
+    import sys as _sys
+    from pathlib import Path as _Path
+    roots = []
+    configured = os.environ.get("HERMES_HUB_GATEWAY_PACKAGE", "").strip()
+    if configured:
+        roots.append(_Path(configured).expanduser())
+    roots.extend([
+        _Path.home() / ".local" / "share" / "hermes-hub-gateway" / "current",
+        _Path(__file__).resolve().parent,
+    ])
+    for root in roots:
+        for candidate in (root, root / "scripts"):
+            if (candidate / "hermes_hub_gateway").is_dir():
+                selected = str(candidate)
+                if selected in _sys.path:
+                    _sys.path.remove(selected)
+                _sys.path.insert(0, selected)
+                return
+
+
 def _hermes_hub_request_context(request=None):
     from hermes_hub_gateway.adapters.hermes.correlation_runtime import request_context
     return request_context(request)
@@ -13444,6 +13470,7 @@ async def _hermes_hub_correlation_middleware(request, handler):
 
 
 def _hermes_hub_install_correlation_runtime():
+    _hermes_hub_gateway_ensure_syspath()
     from hermes_hub_gateway.adapters.hermes.correlation_runtime import install
     return install(web)
 '''
