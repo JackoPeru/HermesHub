@@ -11605,6 +11605,8 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(botchat_changes)
     text, media_delivery_changes = _patch_session_media_delivery_v1(text)
     changes.extend(media_delivery_changes)
+    text, tool_image_changes = _patch_tool_event_images_v1(text)
+    changes.extend(tool_image_changes)
     # Gli handler media generati confrontano i token con hmac.compare_digest, ma
     # l'upstream non importa hmac: senza questo passo il modulo patchato va a
     # NameError (500 su ogni /v1/media) dopo ogni upgrade. Regola idempotente:
@@ -13363,6 +13365,176 @@ def _patch_agent_chat_completion_helpers(text: str) -> tuple[str, list[str]]:
         changes.append("agent emit real llama prompt progress and timings")
 
     return text, changes
+
+
+def _find_session_api_media_target(api_server_path: Path) -> Path | None:
+    """gateway/session_api_media.py (next to platforms/), or None when absent."""
+    candidate = api_server_path.parent.parent / "session_api_media.py"
+    return candidate if candidate.is_file() else None
+
+
+# Appended verbatim by _patch_session_api_media_tool_images_v1 (ported from the
+# verified gateway commit e44bce7016, HermesChat v150 contract).
+_SESSION_API_MEDIA_TOOL_IMAGES_BLOCK = r'''# Image-like tool arguments: the picture the agent itself puts in front of its eyes.
+# ``vision_analyze`` and the image-edit tools take one ``image_url``/``image_path``
+# (file path or URL); ``delegate_task`` nests an ``images`` list per task. Keys are
+# exact on purpose: a ``path`` arg (read_file…) is not evidence of visual analysis.
+_IMAGE_ARG_KEYS = ("image_url", "image_path")
+_IMAGE_ARG_LIST_KEYS = ("images",)
+_TOOL_EVENT_IMAGE_LIMIT = 4
+
+
+def _tool_event_image_url(raw, roots):
+    """One image arg -> a URL the client can fetch, or None when nothing is serveable.
+
+    http(s) args pass through untouched (public pixels are already public); an absolute
+    path under a media root becomes a ``/v1/media/`` id; any other existing image file
+    gets its bytes committed to the native-inputs store first, so a screenshot under a
+    24h-pruned scratch dir is still fetchable after the sweep. ``data:`` args are
+    skipped: their bytes already travel in model payloads, not in UI event frames.
+    """
+    value = str(raw or "").strip()
+    if not value or value.startswith("data:"):
+        return None
+    if value.startswith(("http://", "https://")):
+        return value
+    media_id = media_id_for_path(value, roots)
+    if media_id:
+        return f"/v1/media/{media_id}"
+    try:
+        from gateway.session_ingress_media import capture_native_media, restore_native_media, sniff_image_mime
+        candidate = Path(value).expanduser()
+        if not candidate.is_file():
+            return None
+        with candidate.open("rb") as handle:
+            if sniff_image_mime(handle.read(16)) is None:
+                return None
+        committed = next(iter(restore_native_media(capture_native_media([candidate]))), None)
+    except Exception:
+        return None
+    media_id = media_id_for_path(committed, roots) if committed else None
+    return f"/v1/media/{media_id}" if media_id else None
+
+
+def tool_event_images(args, roots):
+    """Media-proxy URLs for the images a tool call's arguments point at ([] when none).
+
+    The live ``tool.started`` event already carries ``args``; a chat client can't fetch
+    a server path, so the gateway resolves each image arg to a fetchable URL and the
+    client shows WHAT the agent is looking at while the tool runs. Deduplicated and
+    capped; an unresolvable arg is simply absent (the tool's own preview still shows).
+    """
+    refs: list = []
+    if isinstance(args, dict):
+        for key in _IMAGE_ARG_KEYS:
+            value = args.get(key)
+            if isinstance(value, str):
+                refs.append(value)
+        for key in _IMAGE_ARG_LIST_KEYS:
+            value = args.get(key)
+            if isinstance(value, list):
+                refs.extend(v for v in value if isinstance(v, str))
+        for task in args.get("tasks") or ():
+            if isinstance(task, dict) and isinstance(task.get("images"), list):
+                refs.extend(v for v in task["images"] if isinstance(v, str))
+    urls: list = []
+    seen = set()
+    for raw in refs:
+        url = _tool_event_image_url(raw, roots)
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+        if len(urls) >= _TOOL_EVENT_IMAGE_LIMIT:
+            break
+    return urls
+'''
+
+
+# The path->media-id resolver the tool-event block calls. Like the block below
+# it, it lives in an UPSTREAM-owned module (same lesson as media delivery): if
+# an upgrade drops it, tool frames degrade to no-images silently — so the rule
+# guarantees both symbols, each probed separately.
+_MEDIA_ID_FOR_PATH_BLOCK = r'''def media_id_for_path(raw: str, roots) -> str | None:
+    """The media-proxy id (URL-quoted path relative to a served root) for an absolute file path
+    the hub can actually serve; None when the file is missing or sits outside every media root.
+    ``roots`` is the caller-provided list of served root Paths (api_server keeps that list)."""
+    import urllib.parse as _urlparse
+
+    try:
+        candidate = Path(str(raw or "").strip()).expanduser()
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+    except Exception:
+        return None
+    for root in roots():
+        try:
+            rel = resolved.relative_to(Path(root).resolve())
+        except ValueError:
+            continue
+        return _urlparse.quote(rel.as_posix(), safe="")
+    return None
+'''
+
+
+def _patch_session_api_media_tool_images_v1(text: str) -> tuple[str, list[str]]:
+    """SOFT presentation rule on the media module: guarantee the two symbols the
+    tool-event images feature needs (``media_id_for_path`` resolver,
+    ``tool_event_images`` entry point).
+
+    Pure appends behind per-symbol probes, so there is no anchor that could
+    move: an upstream regeneration of the module re-adds exactly what is
+    missing on the next pass; a module that already defines both is left
+    byte-identical.
+    """
+    changes: list[str] = []
+    if "def media_id_for_path(" not in text:
+        text = text.rstrip("\n") + "\n\n\n" + _MEDIA_ID_FOR_PATH_BLOCK
+        changes.append("session_api_media: media_id_for_path resolver")
+    if "def tool_event_images(" not in text:
+        text = text.rstrip("\n") + "\n\n\n" + _SESSION_API_MEDIA_TOOL_IMAGES_BLOCK
+        changes.append("session_api_media: tool_event_images resolver")
+    return text, changes
+
+
+def _patch_tool_event_images_v1(text: str) -> tuple[str, list[str]]:
+    """SOFT presentation rule on the session chat stream: ``tool.started``/
+    ``tool.completed``/``tool.failed`` frames carry an ``images`` list next to
+    ``args`` — the pictures those args point at, resolved by the media module —
+    so a client can SHOW what the agent is looking at while the tool runs
+    (HermesChat tool card, v150).
+
+    Soft by design (purely presentational): when the upstream anchor moved, the
+    frames stay exactly as upstream wrote them, no raise. Idempotent via the
+    call-site marker; the try/except keeps a broken resolver from ever
+    breaking a live tool frame.
+    """
+    if "tool_event_images(args, _hermes_hub_media_roots)" in text:
+        return text, []
+    anchor = (
+        '                events.enqueue(event_name, {"message_id": message_id, '
+        '"tool_name": tool_name, "preview": preview, "args": args})\n'
+    )
+    if anchor not in text:
+        return text, []
+    replacement = (
+        '                payload = {"message_id": message_id, "tool_name": tool_name, '
+        '"preview": preview, "args": args}\n'
+        '                # The picture the agent is putting in front of its eyes: when the tool\n'
+        '                # args reference an image (vision_analyze, I2I tools, delegate images)\n'
+        '                # the event carries fetchable media-proxy URLs, so a client can SHOW\n'
+        '                # what is being looked at while the tool runs (HermesChat tool card).\n'
+        '                try:\n'
+        '                    from gateway.session_api_media import tool_event_images\n'
+        '                    images = tool_event_images(args, _hermes_hub_media_roots)\n'
+        '                except Exception:\n'
+        '                    images = []\n'
+        '                if images:\n'
+        '                    payload["images"] = images\n'
+        '                events.enqueue(event_name, payload)\n'
+    )
+    text = text.replace(anchor, replacement, 1)
+    return text, ["chat stream tool events carry the images their args point at"]
 
 
 def main() -> int:
