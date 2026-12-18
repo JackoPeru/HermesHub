@@ -11603,6 +11603,8 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(phone_changes)
     text, botchat_changes = _patch_bot_chat_discovery_v1(text)
     changes.extend(botchat_changes)
+    text, media_delivery_changes = _patch_session_media_delivery_v1(text)
+    changes.extend(media_delivery_changes)
     # Gli handler media generati confrontano i token con hmac.compare_digest, ma
     # l'upstream non importa hmac: senza questo passo il modulo patchato va a
     # NameError (500 su ogni /v1/media) dopo ogni upgrade. Regola idempotente:
@@ -11626,6 +11628,147 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
         changes.append("hmac import for hub media token compare")
 
     return text, openai_routes_text, changes
+
+
+def _patch_session_media_delivery_v1(text: str) -> tuple[str, list[str]]:
+    """POST /api/sessions/{session_id}/media: recapito file in chat senza turno LLM.
+
+    L'endpoint e' una feature locale (commit 2dc81a0f6a del fork, 14/12) che ogni
+    upgrade upstream cancella: senza questa regola media_watch.py non puo piu'
+    consegnare i job GPU in chat (404). Ogni pezzo ha una propria sonda, perche'
+    un upgrade puo' rigenerare la sola tabella capability (o la route table)
+    lasciando intatto l'handler: la regola deve riparare il pezzo mancante, non
+    fidarsi della presenza altrui. Se un anchor necessario non e' piu' unico/
+    esistente l'upstream ha riorganizzato il modulo: la regola salta in silenzio
+    e l'operatore riporta il diff a mano (nessuna scrittura parziale possibile).
+    Deve stare DOPO la regola del capability-table nel chain: la riga che inserisce
+    sopravvive alla rigenerazione del table-block perche' questa regola la re-inserisce."""
+    changes: list[str] = []
+    cap_wanted = '("session_media_delivery", ("POST"' not in text
+    route_wanted = "self._handle_session_media_delivery)," not in text
+    handler_wanted = "async def _handle_session_media_delivery" not in text
+    roots_wanted = "HERMES_MEDIA_OUTPUT_PATH" not in text
+    if not (cap_wanted or route_wanted or handler_wanted or roots_wanted):
+        return text, changes
+
+    cap_anchor = '    ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),\n'
+    route_anchor = '            ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),\n'
+    handler_anchor = "    async def _prepare_session_chat(self, request: web.Request) -> tuple:\n"
+    roots_anchor = '    roots.append(_Path(raw_news).expanduser())\n'
+    needed = [(cap_wanted, cap_anchor), (route_wanted, route_anchor),
+              (handler_wanted, handler_anchor), (roots_wanted, roots_anchor)]
+    if any(text.count(anchor) != 1 for wanted, anchor in needed if wanted):
+        return text, changes
+
+    if cap_wanted:
+        text = text.replace(
+            cap_anchor,
+            cap_anchor + '    ("session_media_delivery", ("POST", "/api/sessions/{session_id}/media")),\n',
+            1,
+        )
+        changes.append("session media delivery: capability entry")
+    if route_wanted:
+        text = text.replace(
+            route_anchor,
+            route_anchor + '            ("POST", "/api/sessions/{session_id}/media", self._handle_session_media_delivery),\n',
+            1,
+        )
+        changes.append("session media delivery: route registration")
+
+    handler = '''    @_require_auth
+    async def _handle_session_media_delivery(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/media — recapito di file già pronti, senza LLM.
+
+        Il watcher media chiama questa rotta quando i job del GPU manager sono terminali:
+        i file compaiono subito in chat come riga assistant con righe ``MEDIA:``, senza
+        che un turno agente li re-invi. Nessun modello viene interpellato: è un append
+        diretto al transcript. I percorsi devono essere servibili dal media proxy (media
+        roots); gli altri finiscono in ``skipped``. Idempotenza per retry del watcher: se
+        l'ultima riga della sessione è già questa stessa consegna, non si duplica nulla."""
+        session_id = request.match_info["session_id"]
+        _session, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        files = body.get("files")
+        if not isinstance(files, list) or not (1 <= len(files) <= 10):
+            return _error_response("'files' must be a list of 1..10 paths", 400, code="invalid_files")
+        import urllib.parse as _urlparse
+
+        caption = str(body.get("caption") or "").strip()[:500]
+        delivered: list = []
+        skipped: list = []
+        for raw in files:
+            media_id = None
+            try:
+                candidate = Path(str(raw or "").strip()).expanduser()
+                resolved_file = candidate.resolve() if candidate.is_file() else None
+            except Exception:
+                resolved_file = None
+            if resolved_file is not None:
+                for root in _hermes_hub_media_roots():
+                    try:
+                        rel = resolved_file.relative_to(root)
+                    except ValueError:
+                        continue
+                    media_id = _urlparse.quote(rel.as_posix(), safe="")
+                    break
+            if media_id:
+                delivered.append({"path": str(raw), "media_url": f"/v1/media/{media_id}"})
+            else:
+                skipped.append(str(raw))
+        if not delivered:
+            return _error_response("no serveable file among 'files'", 400, code="media_unserveable")
+        lines = ([caption] if caption else []) + [f"MEDIA:{item['path']}" for item in delivered]
+        text = "\\n".join(lines)
+        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            return _error_response("session store unavailable", 503, code="store_unavailable")
+        # A compressed/rotated session keeps delivering into its live continuation tip,
+        # the same resolution the messages endpoint reads (see gateway/wake.py).
+        try:
+            resolved = await store.aio.lineage.resolve_resume_target(session_id)
+            if resolved:
+                session_id = str(resolved)
+        except Exception:
+            logger.debug("media delivery continuation resolve failed for %s", session_id, exc_info=True)
+        try:
+            previous = await store.aio.messages.read_transcript(session_id)
+            if previous and str(previous[-1].as_wire_row().get("content") or "") == text:
+                return web.json_response({
+                    "object": "hermes.session.media_delivery", "session_id": session_id,
+                    "delivered": delivered, "skipped": skipped, "duplicate": True})
+            await store.aio.messages.append_batch(session_id, [NewMessage(
+                role="assistant", content=text, timestamp=time.time(),
+                display_metadata={"media_delivery": True})])
+        except Exception as exc:
+            logger.warning("media delivery append failed for %s: %s", session_id, exc)
+            return _error_response("delivery append failed", 503, code="media_delivery_failed")
+        logger.info(
+            "media delivery: %d file recapitati in chat su sessione %s (no LLM turn)",
+            len(delivered), session_id)
+        return web.json_response({
+            "object": "hermes.session.media_delivery", "session_id": session_id,
+            "delivered": delivered, "skipped": skipped})
+
+'''
+    if handler_wanted:
+        text = text.replace(handler_anchor, handler + handler_anchor, 1)
+        changes.append("session media delivery: handler")
+
+    if roots_wanted:
+        # I job GPU writescono sotto /opt/hermes/media-output: senza questa root i
+        # file consegnati non sono recuperabili dal media proxy.
+        text = text.replace(
+            roots_anchor,
+            roots_anchor + '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output")).expanduser()\n',
+            1,
+        )
+        changes.append("session media delivery: media-output served root")
+
+    return text, changes
 
 
 def _patch_phone_control_v1(text: str) -> tuple[str, list[str]]:
