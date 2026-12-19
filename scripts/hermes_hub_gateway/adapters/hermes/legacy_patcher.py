@@ -13477,20 +13477,53 @@ _MEDIA_ID_FOR_PATH_BLOCK = r'''def media_id_for_path(raw: str, roots) -> str | N
 '''
 
 
+# Rebuilds the v119-era history rehydration (its original code is gone, lost
+# with the pre-slimming api_server generation): persisted user-image rows carry
+# ``[Image attached at: <abs path>]`` hint lines; the chat history endpoint must
+# hand clients image_url parts instead, or the apps print the raw path.
+_HISTORY_REHYDRATE_BLOCK = r'''def history_rehydrate_inline_images(content, roots):
+    """Turn persisted user-image hint lines back into ``image_url`` parts.
+
+    Returns the parts list when at least one hinted path is servable by the
+    media proxy; returns None (leave the stored row untouched) otherwise.
+    Non-servable hints stay inline in the text part."""
+    import re as _re
+
+    if not isinstance(content, str) or "[Image attached at: " not in content:
+        return None
+    images = []
+    text = content
+    for match in _re.finditer(r'\[Image attached at: ([^\]]+)\]', content):
+        media_id = media_id_for_path(match.group(1).strip(), roots)
+        if media_id is None:
+            continue
+        text = text.replace(match.group(0), "", 1)
+        images.append({"type": "image_url", "image_url": {"url": f"/v1/media/{media_id}"}})
+    if not images:
+        return None
+    text = _re.sub(r'\n{3,}', "\n\n", text).strip()
+    parts = ([{"type": "text", "text": text}] if text else []) + images
+    return parts
+'''
+
+
 def _patch_session_api_media_tool_images_v1(text: str) -> tuple[str, list[str]]:
-    """SOFT presentation rule on the media module: guarantee the two symbols the
-    tool-event images feature needs (``media_id_for_path`` resolver,
-    ``tool_event_images`` entry point).
+    """SOFT presentation rule on the media module: guarantee the symbols the image
+    features need (``media_id_for_path`` resolver, ``tool_event_images`` entry
+    point, ``history_rehydrate_inline_images`` for chat history).
 
     Pure appends behind per-symbol probes, so there is no anchor that could
     move: an upstream regeneration of the module re-adds exactly what is
-    missing on the next pass; a module that already defines both is left
+    missing on the next pass; a module that already defines them is left
     byte-identical.
     """
     changes: list[str] = []
     if "def media_id_for_path(" not in text:
         text = text.rstrip("\n") + "\n\n\n" + _MEDIA_ID_FOR_PATH_BLOCK
         changes.append("session_api_media: media_id_for_path resolver")
+    if "def history_rehydrate_inline_images(" not in text:
+        text = text.rstrip("\n") + "\n\n\n" + _HISTORY_REHYDRATE_BLOCK
+        changes.append("session_api_media: history_rehydrate_inline_images resolver")
     if "def tool_event_images(" not in text:
         text = text.rstrip("\n") + "\n\n\n" + _SESSION_API_MEDIA_TOOL_IMAGES_BLOCK
         changes.append("session_api_media: tool_event_images resolver")
@@ -13535,6 +13568,62 @@ def _patch_tool_event_images_v1(text: str) -> tuple[str, list[str]]:
     )
     text = text.replace(anchor, replacement, 1)
     return text, ["chat stream tool events carry the images their args point at"]
+
+
+def _find_api_server_store_target(api_server_path: Path) -> Path | None:
+    """Sibling of the api_server target: the store module that serves
+    GET /api/sessions/{id}/messages. None when the layout has no such file."""
+    candidate = Path(api_server_path).resolve().parent / "api_server_store.py"
+    return candidate if candidate.is_file() else None
+
+
+# History image rehydration on the messages endpoint (same lost feature as the
+# media-module resolver above): the store builds rows with the raw persisted
+# content, so user attachments would show as path text in the clients.
+_STORE_MESSAGES_OLD = (
+    '    return json_response({\n'
+    '        "object": "list", "session_id": resolved_id,\n'
+    '        "data": [adapter._message_response(m.as_wire_row()) for m in page.rows],\n'
+    '        "pagination": pagination,\n'
+    '    })\n'
+)
+_STORE_MESSAGES_NEW = (
+    '    data = [adapter._message_response(m.as_wire_row()) for m in page.rows]\n'
+    '    try:\n'
+    '        # Presentation only: user rows persist attachments as "[Image attached at:\n'
+    '        # <path>]" hint lines; turn servable ones back into image_url parts so the\n'
+    '        # clients show the picture instead of printing the path. Any failure leaves\n'
+    '        # the rows exactly as stored.\n'
+    '        from gateway.session_api_media import history_rehydrate_inline_images\n'
+    '        from gateway.platforms.api_server import _hermes_hub_media_roots\n'
+    '        for row in data:\n'
+    '            if row.get("role") != "user":\n'
+    '                continue\n'
+    '            content = history_rehydrate_inline_images(row.get("content"), _hermes_hub_media_roots)\n'
+    '            if content is not None:\n'
+    '                row["content"] = content\n'
+    '    except Exception:\n'
+    '        pass\n'
+    '    return json_response({\n'
+    '        "object": "list", "session_id": resolved_id,\n'
+    '        "data": data,\n'
+    '        "pagination": pagination,\n'
+    '    })\n'
+)
+
+
+def _patch_api_store_history_images_v1(text: str) -> tuple[str, list[str]]:
+    """SOFT presentation rule on GET /api/sessions/{id}/messages (store module).
+
+    Idempotent via the call-site marker; soft like every presentation rule: an
+    upstream layout change moves the anchor, the endpoint keeps upstream output.
+    """
+    if "history_rehydrate_inline_images(" in text:
+        return text, []
+    if _STORE_MESSAGES_OLD not in text:
+        return text, []
+    text = text.replace(_STORE_MESSAGES_OLD, _STORE_MESSAGES_NEW, 1)
+    return text, ["messages history rehydrates user-image hints into image_url parts"]
 
 
 def main() -> int:

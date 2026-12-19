@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from hermes_hub_gateway.adapters.hermes.legacy_patcher import (  # noqa: E402
+    _patch_api_store_history_images_v1,
     _patch_session_api_media_tool_images_v1,
     _patch_tool_event_images_v1,
 )
@@ -84,34 +85,89 @@ def compact_settled_api_payloads(store, admission_id=None):
     return 0
 '''
 
-    def test_bare_module_gets_both_resolvers_once_then_noop(self):
+    def test_bare_module_gets_all_resolvers_once_then_noop(self):
         patched, changes = _patch_session_api_media_tool_images_v1(self.MODULE)
-        self.assertEqual(len(changes), 2)
+        self.assertEqual(len(changes), 3)
         self.assertEqual(patched.count("def media_id_for_path("), 1)
+        self.assertEqual(patched.count("def history_rehydrate_inline_images("), 1)
         self.assertEqual(patched.count("def tool_event_images("), 1)
         again, changes2 = _patch_session_api_media_tool_images_v1(patched)
         self.assertEqual(changes2, [])
         self.assertEqual(again, patched)
 
-    def test_module_with_existing_path_resolver_gets_only_the_tool_block(self):
+    def test_module_with_existing_path_resolver_gets_only_the_missing_blocks(self):
         with_resolver = self.MODULE + '''
 
 def media_id_for_path(raw, roots):
     return None
 '''
         patched, changes = _patch_session_api_media_tool_images_v1(with_resolver)
-        self.assertEqual(len(changes), 1)
+        self.assertEqual(len(changes), 2)
         self.assertEqual(patched.count("def media_id_for_path("), 1)
         self.assertEqual(patched.count("def tool_event_images("), 1)
 
     def test_regenerated_module_gets_blocks_again(self):
         # The module is upstream-owned: an upgrade can rewrite it wholesale.
         out, changes = _patch_session_api_media_tool_images_v1(self.MODULE.rstrip() + "\n")
-        self.assertEqual(len(changes), 2)
+        self.assertEqual(len(changes), 3)
         self.assertEqual(out.count("def tool_event_images("), 1)
         again, changes2 = _patch_session_api_media_tool_images_v1(out)
         self.assertEqual(changes2, [])
         self.assertEqual(again, out)
+
+    def test_history_rehydrate_turns_servable_hints_into_image_parts(self):
+        import tempfile
+
+        patched, _ = _patch_session_api_media_tool_images_v1(self.MODULE)
+        ns: dict = {}
+        exec(compile(patched, "session_api_media_fixture.py", "exec"), ns)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "sub" / "pic.png"
+            img.parent.mkdir()
+            img.write_bytes(b"\x89PNG")
+            content = f"ciao\n\n[Image attached at: {img}]\n[screenshot]"
+            parts = ns["history_rehydrate_inline_images"](content, lambda: [root])
+            self.assertIsNotNone(parts)
+            self.assertEqual(parts[0]["type"], "text")
+            self.assertNotIn("Image attached at", parts[0]["text"])
+            self.assertEqual(parts[1]["type"], "image_url")
+            self.assertTrue(parts[1]["image_url"]["url"].startswith("/v1/media/"))
+            # Non-servable hint: row must stay exactly as stored.
+            ghost = ns["history_rehydrate_inline_images"](
+                "x [Image attached at: /nonexistent/q.png]", lambda: [root])
+            self.assertIsNone(ghost)
+            self.assertIsNone(ns["history_rehydrate_inline_images"]("testo semplice", lambda: [root]))
+
+
+_STORE_CLEAN = '''async def read_session_messages_response(adapter, request, *, json_response):
+    pagination = {}
+    return json_response({
+        "object": "list", "session_id": resolved_id,
+        "data": [adapter._message_response(m.as_wire_row()) for m in page.rows],
+        "pagination": pagination,
+    })
+'''
+
+
+class StoreHistoryImagesRule(unittest.TestCase):
+    def test_clean_store_gets_rehydration_once_then_noop(self):
+        patched, changes = _patch_api_store_history_images_v1(_STORE_CLEAN)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(patched.count("history_rehydrate_inline_images("), 1)
+        again, changes2 = _patch_api_store_history_images_v1(patched)
+        self.assertEqual(changes2, [])
+        self.assertEqual(again, patched)
+
+    def test_moved_anchor_leaves_response_untouched(self):
+        # Upstream reshaped the response literal: the exact anchor is gone, so
+        # the rule must skip entirely rather than rebuild a half-moved block.
+        moved = _STORE_CLEAN.replace(
+            '        "object": "list", "session_id": resolved_id,\n',
+            '        "session_id": resolved_id, "object": "list",\n')
+        out, changes = _patch_api_store_history_images_v1(moved)
+        self.assertEqual(changes, [])
+        self.assertEqual(out, moved)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,11 @@ class GatewayPatchPlan:
     session_media_target: Path | None = None
     session_media_patched: str | None = None
     session_media_changed: bool = False
+    # SOFT rule on the upstream api_server_store module (history image
+    # rehydration for GET /api/sessions/{id}/messages). Also not Hub-owned.
+    store_target: Path | None = None
+    store_patched: str | None = None
+    store_changed: bool = False
 
     @property
     def actionable_helper_changes(self) -> tuple[str, ...]:
@@ -65,6 +70,12 @@ class GatewayPatchPlan:
                 or self.session_media_patched is None):
             return ()
         return (f"session media module {self.session_media_target.name}",)
+
+    @property
+    def actionable_store_changes(self) -> tuple[str, ...]:
+        if not self.store_changed or self.store_target is None or self.store_patched is None:
+            return ()
+        return (f"messages store module {self.store_target.name}",)
 
 
 def build_patch_plan(target: Path, helper_target: Path | None = None) -> GatewayPatchPlan:
@@ -96,6 +107,14 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
         session_media_patched, _sm_changes = legacy_patcher._patch_session_api_media_tool_images_v1(
             session_media_original)
         session_media_changed = session_media_patched != session_media_original
+    store_target = legacy_patcher._find_api_server_store_target(target)
+    store_patched: str | None = None
+    store_changed = False
+    if store_target is not None:
+        store_original = store_target.read_text(encoding="utf-8")
+        store_patched, _store_changes = legacy_patcher._patch_api_store_history_images_v1(
+            store_original)
+        store_changed = store_patched != store_original
     if route_original is None and runs_original is None:
         patched, changes = legacy_patcher._patch_text(original)
         route_patched = None
@@ -147,6 +166,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
             session_media_target=session_media_target,
             session_media_patched=session_media_patched,
             session_media_changed=session_media_changed,
+            store_target=store_target,
+            store_patched=store_patched,
+            store_changed=store_changed,
         )
 
     helper_original = resolved_helper.read_text(encoding="utf-8")
@@ -178,6 +200,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
         session_media_target=session_media_target,
         session_media_patched=session_media_patched,
         session_media_changed=session_media_changed,
+        store_target=store_target,
+        store_patched=store_patched,
+        store_changed=store_changed,
     )
 
 
@@ -199,6 +224,8 @@ def _print_check(plan: GatewayPatchPlan) -> None:
     for change in plan.actionable_module_changes:
         print(f"- {change}")
     for change in plan.actionable_session_media_changes:
+        print(f"- {change}")
+    for change in plan.actionable_store_changes:
         print(f"- {change}")
     if plan.helper_target is not None:
         print(f"Hermes Agent stream helper: {plan.helper_target}")
@@ -234,19 +261,21 @@ def run_patcher(argv: list[str] | None = None) -> int:
     actionable_detach_changes = _actionable_detach_changes(plan)
     actionable_module_changes = plan.actionable_module_changes
     actionable_session_media = plan.actionable_session_media_changes
+    actionable_store = plan.actionable_store_changes
     if args.check:
         _print_check(plan)
         # Exit status drives rehub-patch.sh: 0 = already patched (skip),
         # 1 = changes pending (apply), anything else = error.
         if (plan.changes or plan.actionable_helper_changes or actionable_resume_changes
                 or actionable_detach_changes or actionable_module_changes
-                or actionable_session_media):
+                or actionable_session_media or actionable_store):
             return 1
         return 0
 
     if (not plan.target_changed and not plan.route_changed and not plan.actionable_helper_changes
             and not actionable_resume_changes and not actionable_detach_changes
-            and not actionable_module_changes and not actionable_session_media):
+            and not actionable_module_changes and not actionable_session_media
+            and not actionable_store):
         print(f"Hermes native gateway already patched: {plan.target}")
         if plan.route_target is not None:
             print(f"Hermes OpenAI route module already patched: {plan.route_target}")
@@ -276,11 +305,16 @@ def run_patcher(argv: list[str] | None = None) -> int:
     if (plan.session_media_target is not None and actionable_session_media
             and plan.session_media_patched is not None):
         updates.append((plan.session_media_target, plan.session_media_patched))
+    if (plan.store_target is not None and actionable_store
+            and plan.store_patched is not None):
+        updates.append((plan.store_target, plan.store_patched))
     backups = legacy_patcher._write_compiled_transaction(updates)
     if plan.module_target is not None and actionable_module_changes:
         print(f"{'Created' if module_created else 'Updated'} Hub module: {plan.module_target}")
     if actionable_session_media:
         print(f"Updated session media module: {plan.session_media_target}")
+    if actionable_store:
+        print(f"Updated messages store module: {plan.store_target}")
 
     if plan.target_changed:
         print(f"Hermes native gateway patched: {plan.target}")
