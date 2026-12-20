@@ -122,7 +122,7 @@ preflight_checkout_state() {
   unstaged="$(git -C "$AGENT_ROOT" diff --name-only)"
   for file in $unstaged; do
     case "$file" in
-      gateway/platforms/api_server.py|agent/chat_completion_helpers.py) ;;
+      gateway/platforms/api_server.py|gateway/platforms/api_server_openai_routes.py|gateway/platforms/api_server_runs.py|gateway/platforms/api_server_store.py|gateway/session_api_media.py|agent/chat_completion_helpers.py) ;;
       *) echo "ERROR: refusing update with unrelated Hermes Agent edit: $file" >&2; return 1 ;;
     esac
   done
@@ -172,13 +172,14 @@ cleanup_hub_patch_backups() {
 
 managed_patch_matches_head() {
   local source_root="$TMP_DIR/source" file
-  mkdir -p "$source_root/gateway/platforms" "$source_root/agent"
-  git -C "$AGENT_ROOT" show "$ACTIVE_SHA:gateway/platforms/api_server.py" > "$source_root/gateway/platforms/api_server.py" || return 1
-  if git -C "$AGENT_ROOT" cat-file -e "$ACTIVE_SHA:agent/chat_completion_helpers.py" 2>/dev/null; then
-    git -C "$AGENT_ROOT" show "$ACTIVE_SHA:agent/chat_completion_helpers.py" > "$source_root/agent/chat_completion_helpers.py" || return 1
-  fi
+  mkdir -p "$source_root/gateway/platforms" "$source_root/gateway" "$source_root/agent"
+  for file in gateway/platforms/api_server.py gateway/platforms/api_server_openai_routes.py gateway/platforms/api_server_runs.py gateway/platforms/api_server_store.py gateway/session_api_media.py agent/chat_completion_helpers.py; do
+    if git -C "$AGENT_ROOT" cat-file -e "$ACTIVE_SHA:$file" 2>/dev/null; then
+      git -C "$AGENT_ROOT" show "$ACTIVE_SHA:$file" > "$source_root/$file" || return 1
+    fi
+  done
   python3 "$PATCHER" --target "$source_root/gateway/platforms/api_server.py" >/dev/null || return 1
-  for file in gateway/platforms/api_server.py agent/chat_completion_helpers.py gateway/platforms/hermes_hub_botchat.py gateway/platforms/hermes_hub_session_home.py; do
+  for file in gateway/platforms/api_server.py gateway/platforms/api_server_openai_routes.py gateway/platforms/api_server_runs.py gateway/platforms/api_server_store.py gateway/session_api_media.py agent/chat_completion_helpers.py gateway/platforms/hermes_hub_botchat.py gateway/platforms/hermes_hub_session_home.py; do
     if [ ! -f "$source_root/$file" ]; then
       if [ -f "$AGENT_ROOT/$file" ]; then
         echo "ERROR: refusing update; unexpected Hub file: $file" >&2

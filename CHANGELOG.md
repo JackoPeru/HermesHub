@@ -2,6 +2,13 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.371 - 2026-12-20
+
+- Release correttiva: versioni allineate a `0.6.371` per Windows, AdminBridge e Android (`versionCode 371`).
+- Updater gateway: il preflight verifica tutti i moduli managed dal patcher e include i moduli upstream necessari nella staging; i file utente modificati continuaa a bloccare l'aggiornamento.
+- Gateway: release ufficiale con session-home, timeout backup e preflight esteso, senza patch manuali sul gateway live.
+- Android: include i fix `MissingPermission` e `windowLightNavigationBar` già verificati.
+
 ## 0.6.370 - 2026-12-20
 
 - Release completa: versioni allineate a `0.6.370` per Windows, AdminBridge e Android (`versionCode 370`).

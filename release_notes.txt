@@ -1,8 +1,8 @@
-Hermes Hub 0.6.370 (release completa e updater gateway stabile)
+Hermes Hub 0.6.371 (release correttiva per updater gateway)
 
-- Updater gateway: i moduli Hub generati dal patcher sono riconosciuti e verificati prima di un aggiornamento Autonomo. Un file utente modificato continua a bloccare l'update, mentre i file generati identici all'output ufficiale non lo bloccano piu'. I backup non verificati vengono preservati invece di essere eliminati.
-- Gateway: incluse nel release ufficiale le regole session-home e i timeout di backup, senza patch manuali sul gateway live.
-- Android: corretto il controllo MissingPermission per il microfono e dichiarato esplicitamente l'uso di windowLightNavigationBar dall'API 27 nella build standard.
-- Versioni allineate a 0.6.370 per Windows, AdminBridge e Android (versionCode 370).
-- Verifiche: test di regressione updater, Ruff, sintassi shell e lint Android release.
-- Asset: `HermesHub-0.6.370-linux-gateway.tar.gz` con sidecar `.sha256`.
+- Updater gateway: il preflight riconosce e verifica tutti i moduli managed dal patcher, inclusi route, run lifecycle, store, media e moduli Hub generati. La staging del controllo include i moduli upstream necessari; i file utente modificati continuaa a bloccare l'update.
+- Gateway: release ufficiale con le regole session-home, i timeout di backup e il preflight esteso, senza patch manuali sul gateway live.
+- Android: include i fix MissingPermission e windowLightNavigationBar già verificati.
+- Versioni allineate a 0.6.371 per Windows, AdminBridge e Android (versionCode 371).
+- Verifiche: preflight updater sul gateway live, test di regressione, Ruff, sintassi shell, release consistency e lint Android.
+- Asset: HermesHub-0.6.371-linux-gateway.tar.gz, HermesHub-0.6.371-android.apk e NemoclawChat.Windows_0.6.371.0_x64.msix, con sidecar SHA-256.
