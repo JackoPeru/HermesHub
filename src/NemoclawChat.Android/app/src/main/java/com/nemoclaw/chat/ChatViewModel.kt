@@ -9,6 +9,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 
 internal const val CHAT_DRAFT_SAVED_KEY = "chat_viewmodel.draft"
@@ -56,19 +58,18 @@ internal class ChatViewModel(private val savedState: SavedStateHandle) : ViewMod
 
     init {
         restoreChatStateIfEmpty(chatState, savedState)
-        // L'id conversazione si salva SUBITO (niente debounce): se l'utente
-        // esce entro 500ms dall'invio, al rientro la chat si ritrova lo stesso.
         persistScope.launch {
-            snapshotFlow { chatState.activeConversationId }
+            val activeIds = snapshotFlow { chatState.activeConversationId }
                 .distinctUntilChanged()
-                .collect { savedState[CHAT_ACTIVE_CONVERSATION_SAVED_KEY] = it.orEmpty() }
-        }
-        // La bozza resta debounced (keystroke continui, niente spam di write).
-        persistScope.launch {
-            snapshotFlow { chatState.draft }
+                .map { CHAT_ACTIVE_CONVERSATION_SAVED_KEY to it.orEmpty() }
+            val drafts = snapshotFlow { chatState.draft }
                 .debounce(CHAT_SAVED_STATE_DEBOUNCE_MS)
                 .distinctUntilChanged()
-                .collect { savedState[CHAT_DRAFT_SAVED_KEY] = it }
+                .map { CHAT_DRAFT_SAVED_KEY to it }
+            // Un solo collector serializza le scritture su SavedStateHandle.
+            merge(activeIds, drafts).collect { (key, value) ->
+                savedState[key] = value
+            }
         }
     }
 

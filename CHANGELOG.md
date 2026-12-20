@@ -8,6 +8,7 @@ Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub res
 - Updater gateway: il preflight verifica tutti i moduli managed dal patcher e include i moduli upstream necessari nella staging; i file utente modificati continuaa a bloccare l'aggiornamento.
 - Gateway: release ufficiale con session-home, timeout backup e preflight esteso, senza patch manuali sul gateway live.
 - Android: include i fix `MissingPermission` e `windowLightNavigationBar` già verificati.
+- Chat: un solo collector serializza le escrituras su `SavedStateHandle`, eliminando la race tra draft debounced e ID conversazione immediato.
 
 ## 0.6.370 - 2026-12-20
 
