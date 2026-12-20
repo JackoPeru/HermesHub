@@ -2,6 +2,14 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.370 - 2026-12-20
+
+- Release completa: versioni allineate a `0.6.370` per Windows, AdminBridge e Android (`versionCode 370`).
+- Updater gateway: i moduli generati `hermes_hub_botchat.py` e `hermes_hub_session_home.py` vengono accettati solo se identici all'output del patcher; i file utente modificati continuano a bloccare l'aggiornamento. I backup non verificati vengono preservati.
+- Gateway: incluse nel release ufficiale le regole session-home e i timeout di backup, senza patch manuali sul gateway live.
+- Android: corretto `MissingPermission` per il microfono e dichiarato `tools:targetApi="27"` per `windowLightNavigationBar` nella build standard.
+- Verifiche: test di regressione updater, Ruff, sintassi shell e lint Android release.
+
 ## 0.6.364 - 2026-12-16
 
 - Nuova rotta hub `GET /v1/hub/bot_chat` (raggiungibile anche come `/p/<profile>/v1/hub/bot_chat` con la stessa auth Bearer delle altre rotte hub): discovery della sessione canonica "Bot Chat" del profilo della richiesta. Risponde `{"session_id": "<id>", "title": "Bot Chat"}`; `404 {"error": "bot_chat_absent"}` se quella sessione non esiste, `503 {"error": "session_store_unavailable"}` se lo store non è disponibile (sono due fatti diversi, e un 404 inventato sarebbe una bugia). Quella sessione è `hidden=1` nello store: non compare in `GET /api/sessions`, quindi prima un client che voleva la lane continua del bot — dove finiscono le notifiche `deliver: bot-chat` — doveva indovinare l'id a mano. Il lookup è quello del repository (`sessions.get_by_title` con `persistence.conversation.sessions.CANONICAL_BOT_CHAT_TITLE`): nessuna SQL scritta a mano e nessuna copia locale del titolo, così restano valide le semantiche del store (record archiviato deliberatamente = assente, `hidden` = trovato) e un record senza id legge come assente invece di produrre una risposta con id vuoto.

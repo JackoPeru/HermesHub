@@ -99,15 +99,23 @@ PY
 }
 
 preflight_checkout_state() {
-  local staged unstaged file
+  local staged unstaged file managed_check=false
   local -a untracked=()
   staged="$(git -C "$AGENT_ROOT" diff --cached --name-only)"
   if [ -n "$staged" ]; then echo "ERROR: refusing update with staged Hermes Agent changes" >&2; return 1; fi
   mapfile -d '' -t untracked < <(git -C "$AGENT_ROOT" ls-files --others --exclude-standard -z)
   for file in "${untracked[@]}"; do
     if ! is_verified_hub_patch_backup "$file" "$ACTIVE_SHA"; then
-      echo "ERROR: refusing update with untracked Hermes Agent file: $file" >&2
-      return 1
+      case "$file" in
+        gateway/platforms/hermes_hub_botchat.py|gateway/platforms/hermes_hub_session_home.py)
+          # Moduli generati dal patcher: il contenuto viene verificato sotto.
+          managed_check=true
+          ;;
+        *)
+          echo "ERROR: refusing update with untracked Hermes Agent file: $file" >&2
+          return 1
+          ;;
+      esac
     fi
   done
   cleanup_hub_patch_backups "$ACTIVE_SHA" || return 1
@@ -118,7 +126,9 @@ preflight_checkout_state() {
       *) echo "ERROR: refusing update with unrelated Hermes Agent edit: $file" >&2; return 1 ;;
     esac
   done
-  [ -z "$unstaged" ] || managed_patch_matches_head
+  if [ -n "$unstaged" ] || [ "$managed_check" = true ]; then
+    managed_patch_matches_head
+  fi
 }
 
 is_verified_hub_patch_backup() {
@@ -161,15 +171,27 @@ cleanup_hub_patch_backups() {
 }
 
 managed_patch_matches_head() {
-  local source_root="$TMP_DIR/source"
+  local source_root="$TMP_DIR/source" file
   mkdir -p "$source_root/gateway/platforms" "$source_root/agent"
   git -C "$AGENT_ROOT" show "$ACTIVE_SHA:gateway/platforms/api_server.py" > "$source_root/gateway/platforms/api_server.py" || return 1
   if git -C "$AGENT_ROOT" cat-file -e "$ACTIVE_SHA:agent/chat_completion_helpers.py" 2>/dev/null; then
     git -C "$AGENT_ROOT" show "$ACTIVE_SHA:agent/chat_completion_helpers.py" > "$source_root/agent/chat_completion_helpers.py" || return 1
   fi
   python3 "$PATCHER" --target "$source_root/gateway/platforms/api_server.py" >/dev/null || return 1
-  for file in gateway/platforms/api_server.py agent/chat_completion_helpers.py; do
-    if git -C "$AGENT_ROOT" diff --quiet -- "$file"; then continue; fi
+  for file in gateway/platforms/api_server.py agent/chat_completion_helpers.py gateway/platforms/hermes_hub_botchat.py gateway/platforms/hermes_hub_session_home.py; do
+    if [ ! -f "$source_root/$file" ]; then
+      if [ -f "$AGENT_ROOT/$file" ]; then
+        echo "ERROR: refusing update; unexpected Hub file: $file" >&2
+        return 1
+      fi
+      continue
+    fi
+    if [ ! -f "$AGENT_ROOT/$file" ]; then
+      continue
+    fi
+    if git -C "$AGENT_ROOT" ls-files --error-unmatch "$file" >/dev/null 2>&1; then
+      if git -C "$AGENT_ROOT" diff --quiet -- "$file"; then continue; fi
+    fi
     if ! cmp -s "$source_root/$file" "$AGENT_ROOT/$file"; then
       echo "ERROR: refusing update; managed path contains non-Hub changes: $file" >&2
       return 1

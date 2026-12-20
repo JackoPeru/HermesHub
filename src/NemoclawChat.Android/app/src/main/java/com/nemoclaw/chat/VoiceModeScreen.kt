@@ -1,6 +1,7 @@
 package com.nemoclaw.chat
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
@@ -867,6 +868,8 @@ private fun bluetoothCaptureInput(context: Context): AudioDeviceInfo? {
     }
 }
 
+// captureVoiceUtterance verifica RECORD_AUDIO prima di chiamare questa funzione.
+@SuppressLint("MissingPermission")
 private suspend fun recordVoiceUtterance(
     context: Context,
     minimumBuffer: Int,
