@@ -11629,6 +11629,9 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
             text = "import hmac\n" + text
         changes.append("hmac import for hub media token compare")
 
+    text, session_home_changes = _patch_session_home_v1(text)
+    changes.extend(session_home_changes)
+
     return text, openai_routes_text, changes
 
 
@@ -13568,6 +13571,180 @@ def _patch_tool_event_images_v1(text: str) -> tuple[str, list[str]]:
     )
     text = text.replace(anchor, replacement, 1)
     return text, ["chat stream tool events carry the images their args point at"]
+
+
+# --------------------------------------------------------------------------
+# Session-home fallback (regola 2026-12-19): un id di sessione appartiene a un
+# solo profilo. Una rotta di lane (/p/<profile>/api/sessions/<id>...) legge
+# solo lo store di quel profilo, quindi una chat creata sotto un bot e aperta
+# sotto un altro risponde 404 "session_not_found" e dal client diventa
+# irraggiungibile (osservato sull'app: chat del profilo core riaperte dalla
+# lane coder). La regola delega a un modulo generato accanto ad api_server.py:
+# sull'miss cerca il profilo owner nel registry delle autorita' e installa
+# quello store come override request-scoped, cosi' messaggi e continuazione
+# leggono dove vive la riga. Il costo e' pagato solo sull'miss; gateway non
+# multiplexati non hanno altre autorita' e restano con il comportamento
+# upstream. Le due sostituzioni (_get_existing_session_or_404 + _store_beside)
+# entrano insieme o per niente: da sola la prima servirebbe una trascrizione
+# vuota (riga dall'owner, messaggi dalla lane) al posto del 404, che e' una
+# bugia peggiore dell'errore.
+# --------------------------------------------------------------------------
+SESSION_HOME_MODULE_NAME = "hermes_hub_session_home.py"
+_SESSION_HOME_GET_MARKER = "from gateway.platforms.hermes_hub_session_home import resolve_session_home"
+_SESSION_HOME_STORE_MARKER = "from gateway.platforms.hermes_hub_session_home import store_override"
+
+_SESSION_HOME_GET_ANCHOR = '''        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            return None, self._session_db_unavailable()
+        session = await store.aio.sessions.get(session_id)
+        if session is None:
+            return None, _error_response(f"Session not found: {session_id}", 404, code="session_not_found")
+'''
+_SESSION_HOME_GET_NEW = '''        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            return None, self._session_db_unavailable()
+        session = await store.aio.sessions.get(session_id)
+        # HERMES_HUB_SESSION_HOME_BEGIN
+        # A session id belongs to exactly one profile: on a miss in the lane
+        # store, ask the session-authority registry who owns the id before
+        # answering 404. A hit installs the owning store as the request-scoped
+        # store_override so the rest of the request reads the same rows.
+        if session is None:
+            from gateway.platforms.hermes_hub_session_home import resolve_session_home
+            session = resolve_session_home(self, session_id)
+        # HERMES_HUB_SESSION_HOME_END
+        if session is None:
+            return None, _error_response(f"Session not found: {session_id}", 404, code="session_not_found")
+'''
+_SESSION_HOME_STORE_ANCHOR = '''        from gateway.platforms.api_server_store import adapter_persistence
+        return None if db is None or (store := adapter_persistence(self)) is None else _api_drain.wrap_store_aio(store, _api_drain.drain_gate(self))'''
+_SESSION_HOME_STORE_NEW = '''        from gateway.platforms.api_server_store import adapter_persistence
+        # HERMES_HUB_SESSION_HOME_BEGIN
+        from gateway.platforms.hermes_hub_session_home import store_override
+        store = store_override()
+        if store is None:
+            store = adapter_persistence(self)
+        # HERMES_HUB_SESSION_HOME_END
+        return None if db is None or store is None else _api_drain.wrap_store_aio(store, _api_drain.drain_gate(self))'''
+
+
+def _find_session_home_module_target(api_server_path: Path) -> Path:
+    """Il modulo hub accanto ad api_server.py (esiste solo dopo la prima apply)."""
+    return api_server_path.with_name(SESSION_HOME_MODULE_NAME)
+
+
+def _session_home_module_text() -> str:
+    """Sorgente completa del modulo session-home; il marker in testa e' contrattuale."""
+    return r'''# HERMES_HUB_SESSION_HOME_V1
+"""Cross-profile session-home resolution for session routes (Hermes Hub addition).
+
+A session id belongs to exactly one profile store, and a profile-scoped route
+(``/p/<profile>/api/sessions/{id}`` and friends) reads only that profile's
+store. A client that names an exact id created under another bot therefore
+gets ``404 session_not_found`` and the chat becomes unreachable from the
+current lane. ``resolve_session_home`` is the adapter's miss-path: it asks the
+session-authority registry which profile owns the id, caches the answer (an id
+never changes owner), and installs the owning store as a request-scoped
+``store_override()`` — a ContextVar, so it lives exactly as long as the
+request task — which keeps follow-up reads (messages, single message, chat
+continuation) on the store the row came from.
+
+The module is pure logic: no HTTP, no listener, no upstream symbols at import
+time. ``gateway.session_authorities`` is imported lazily inside the function,
+so a checkout without the multiplexing registry degrades to "no other owner"
+and the upstream 404 stands.
+"""
+
+from __future__ import annotations
+
+import logging
+from contextvars import ContextVar
+
+logger = logging.getLogger(__name__)
+
+_owner_by_session: dict[str, str] = {}
+_MAX_CACHE = 4096
+
+_store_override: ContextVar = ContextVar("hermes_hub_session_store_override", default=None)
+
+
+def store_override():
+    """The owning profile's persistence for the current request, or None."""
+    return _store_override.get()
+
+
+def _record_from(authority, session_id: str):
+    sessions = getattr(authority, "sessions", None)
+    persistence = getattr(authority, "persistence", None)
+    if sessions is None or persistence is None:
+        return None
+    try:
+        return sessions.get(session_id)
+    except Exception:  # a store that cannot answer is simply not the owner
+        logger.debug("hermes_hub_session_home: store lookup failed for %r", session_id,
+                     exc_info=True)
+        return None
+
+
+def resolve_session_home(adapter, session_id: str):
+    """Return the session record from the profile that owns *session_id*, else None.
+
+    On a hit the owning authority's persistence becomes this request's
+    ``store_override()``. The lookup is synchronous on purpose: a ContextVar
+    set inside ``asyncio.to_thread`` would not propagate back to the request
+    task, and each probe is one indexed SELECT per authority, paid only on a
+    lane miss.
+    """
+    runner = getattr(adapter, "gateway_runner", None)
+    if runner is None or not session_id:
+        return None
+    try:
+        from gateway.session_authorities import all_authorities, authority_for_home
+    except Exception:
+        return None
+    cached_home = _owner_by_session.get(session_id)
+    if cached_home is not None:
+        authority = authority_for_home(runner, cached_home)
+        record = _record_from(authority, session_id) if authority is not None else None
+        if record is None:
+            _owner_by_session.pop(session_id, None)
+        else:
+            _store_override.set(authority.persistence)
+            return record
+    for authority in all_authorities(runner):
+        record = _record_from(authority, session_id)
+        if record is None:
+            continue
+        home = getattr(authority, "profile_id", None)
+        if home is not None and len(_owner_by_session) < _MAX_CACHE:
+            _owner_by_session[session_id] = str(home)
+        _store_override.set(authority.persistence)
+        logger.info("hermes_hub_session_home: %s is owned by %s; serving this request "
+                    "from its store", session_id, home or "<launch>")
+        return record
+    return None
+'''
+
+
+def _patch_session_home_v1(text: str) -> tuple[str, list[str]]:
+    """Entrambe le sostituzioni insieme o per niente (vedi commento sopra)."""
+    changes: list[str] = []
+    get_done = _SESSION_HOME_GET_MARKER in text
+    store_done = _SESSION_HOME_STORE_MARKER in text
+    if get_done and store_done:
+        return text, changes
+    if get_done or store_done:
+        raise PatchError(
+            "Hermes Hub session-home block is half-applied and the missing half's "
+            "anchor is gone: lane/owner mix would answer an empty transcript")
+    if text.count(_SESSION_HOME_GET_ANCHOR) != 1 or text.count(_SESSION_HOME_STORE_ANCHOR) != 1:
+        # Layout without both exact bodies: upstream moved the method, or a
+        # pre-multiplex checkout. Keep the upstream per-profile 404.
+        return text, changes
+    text = text.replace(_SESSION_HOME_GET_ANCHOR, _SESSION_HOME_GET_NEW, 1)
+    text = text.replace(_SESSION_HOME_STORE_ANCHOR, _SESSION_HOME_STORE_NEW, 1)
+    changes.append("session-home fallback on session routes")
+    return text, changes
 
 
 def _find_api_server_store_target(api_server_path: Path) -> Path | None:

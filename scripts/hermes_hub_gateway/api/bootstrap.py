@@ -49,6 +49,11 @@ class GatewayPatchPlan:
     store_target: Path | None = None
     store_patched: str | None = None
     store_changed: bool = False
+    # Generated hub module for the session-home fallback, beside api_server.py
+    # (same contract as the botchat module: regenerated on every pass).
+    session_module_target: Path | None = None
+    session_module_text: str | None = None
+    session_module_changed: bool = False
 
     @property
     def actionable_helper_changes(self) -> tuple[str, ...]:
@@ -77,6 +82,12 @@ class GatewayPatchPlan:
             return ()
         return (f"messages store module {self.store_target.name}",)
 
+    @property
+    def actionable_session_module_changes(self) -> tuple[str, ...]:
+        if not self.session_module_changed or self.session_module_target is None:
+            return ()
+        return (f"session-home module {self.session_module_target.name}",)
+
 
 def build_patch_plan(target: Path, helper_target: Path | None = None) -> GatewayPatchPlan:
     original = target.read_text(encoding="utf-8")
@@ -86,6 +97,12 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
         module_target.read_text(encoding="utf-8") if module_target.is_file() else None
     )
     module_changed = module_text != module_original
+    session_module_target = legacy_patcher._find_session_home_module_target(target)
+    session_module_text = legacy_patcher._session_home_module_text()
+    session_module_original = (
+        session_module_target.read_text(encoding="utf-8") if session_module_target.is_file() else None
+    )
+    session_module_changed = session_module_text != session_module_original
     route_target = legacy_patcher._find_openai_routes_target(target)
     route_original = route_target.read_text(encoding="utf-8") if route_target is not None else None
     runs_target = legacy_patcher._find_runs_module_target(target)
@@ -163,6 +180,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
             module_target=module_target,
             module_text=module_text,
             module_changed=module_changed,
+            session_module_target=session_module_target,
+            session_module_text=session_module_text,
+            session_module_changed=session_module_changed,
             session_media_target=session_media_target,
             session_media_patched=session_media_patched,
             session_media_changed=session_media_changed,
@@ -197,6 +217,9 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
         module_target=module_target,
         module_text=module_text,
         module_changed=module_changed,
+        session_module_target=session_module_target,
+        session_module_text=session_module_text,
+        session_module_changed=session_module_changed,
         session_media_target=session_media_target,
         session_media_patched=session_media_patched,
         session_media_changed=session_media_changed,
@@ -216,12 +239,15 @@ def _actionable_detach_changes(plan: GatewayPatchPlan) -> tuple[str, ...]:
 
 
 def _print_check(plan: GatewayPatchPlan) -> None:
-    pending = bool(plan.changes or plan.actionable_helper_changes or plan.actionable_module_changes)
+    pending = bool(plan.changes or plan.actionable_helper_changes or plan.actionable_module_changes
+                   or plan.actionable_session_module_changes)
     state = "already patched" if not pending else "patchable"
     print(f"Hermes native gateway patch {state}: {plan.target}")
     for change in plan.changes:
         print(f"- {change}")
     for change in plan.actionable_module_changes:
+        print(f"- {change}")
+    for change in plan.actionable_session_module_changes:
         print(f"- {change}")
     for change in plan.actionable_session_media_changes:
         print(f"- {change}")
@@ -262,20 +288,22 @@ def run_patcher(argv: list[str] | None = None) -> int:
     actionable_module_changes = plan.actionable_module_changes
     actionable_session_media = plan.actionable_session_media_changes
     actionable_store = plan.actionable_store_changes
+    actionable_session_module = plan.actionable_session_module_changes
     if args.check:
         _print_check(plan)
         # Exit status drives rehub-patch.sh: 0 = already patched (skip),
         # 1 = changes pending (apply), anything else = error.
         if (plan.changes or plan.actionable_helper_changes or actionable_resume_changes
                 or actionable_detach_changes or actionable_module_changes
-                or actionable_session_media or actionable_store):
+                or actionable_session_media or actionable_store
+                or actionable_session_module):
             return 1
         return 0
 
     if (not plan.target_changed and not plan.route_changed and not plan.actionable_helper_changes
             and not actionable_resume_changes and not actionable_detach_changes
             and not actionable_module_changes and not actionable_session_media
-            and not actionable_store):
+            and not actionable_store and not actionable_session_module):
         print(f"Hermes native gateway already patched: {plan.target}")
         if plan.route_target is not None:
             print(f"Hermes OpenAI route module already patched: {plan.route_target}")
@@ -308,9 +336,21 @@ def run_patcher(argv: list[str] | None = None) -> int:
     if (plan.store_target is not None and actionable_store
             and plan.store_patched is not None):
         updates.append((plan.store_target, plan.store_patched))
+    session_module_created = bool(
+        plan.session_module_target is not None and actionable_session_module
+        and not plan.session_module_target.is_file())
+    if (plan.session_module_target is not None and plan.session_module_changed
+            and plan.session_module_text is not None):
+        # Same contract as the botchat module: regenerated like a
+        # marker-bounded block, so an agent update that deletes it gets it
+        # back on the next patch pass.
+        updates.append((plan.session_module_target, plan.session_module_text))
     backups = legacy_patcher._write_compiled_transaction(updates)
     if plan.module_target is not None and actionable_module_changes:
         print(f"{'Created' if module_created else 'Updated'} Hub module: {plan.module_target}")
+    if plan.session_module_target is not None and actionable_session_module:
+        print(f"{'Created' if session_module_created else 'Updated'} Hub module: "
+              f"{plan.session_module_target}")
     if actionable_session_media:
         print(f"Updated session media module: {plan.session_media_target}")
     if actionable_store:
