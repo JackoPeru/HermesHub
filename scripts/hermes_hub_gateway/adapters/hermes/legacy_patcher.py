@@ -11649,6 +11649,11 @@ def _patch_session_media_delivery_v1(text: str) -> tuple[str, list[str]]:
     Deve stare DOPO la regola del capability-table nel chain: la riga che inserisce
     sopravvive alla rigenerazione del table-block perche' questa regola la re-inserisce."""
     changes: list[str] = []
+    bad_roots_line = '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output")).expanduser()\n'
+    good_roots_line = '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output").expanduser())\n'
+    if bad_roots_line in text:
+        text = text.replace(bad_roots_line, good_roots_line, 1)
+        changes.append("session media delivery: media-output root fix")
     cap_wanted = '("session_media_delivery", ("POST"' not in text
     route_wanted = "self._handle_session_media_delivery)," not in text
     handler_wanted = "async def _handle_session_media_delivery" not in text
@@ -11768,7 +11773,7 @@ def _patch_session_media_delivery_v1(text: str) -> tuple[str, list[str]]:
         # file consegnati non sono recuperabili dal media proxy.
         text = text.replace(
             roots_anchor,
-            roots_anchor + '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output")).expanduser()\n',
+            roots_anchor + good_roots_line,
             1,
         )
         changes.append("session media delivery: media-output served root")

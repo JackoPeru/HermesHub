@@ -60,7 +60,8 @@ class APIServerAdapter:
 CAP_LINE = '    ("session_media_delivery", ("POST", "/api/sessions/{session_id}/media")),\n'
 ROUTE_LINE = '            ("POST", "/api/sessions/{session_id}/media", self._handle_session_media_delivery),\n'
 HANDLER_DEF = "    async def _handle_session_media_delivery(self, request: web.Request) -> web.Response:"
-ROOTS_LINE = '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output")).expanduser()\n'
+ROOTS_LINE = '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output").expanduser())\n'
+BAD_ROOTS_LINE = '    roots.append(_Path(os.environ.get("HERMES_MEDIA_OUTPUT_PATH") or "/opt/hermes/media-output")).expanduser()\n'
 
 
 class SessionMediaDeliveryPatcherTests(unittest.TestCase):
@@ -84,6 +85,18 @@ class SessionMediaDeliveryPatcherTests(unittest.TestCase):
         again, changes = _patch_session_media_delivery_v1(patched)
         self.assertEqual(patched, again)
         self.assertEqual([], changes)
+
+    def test_previously_generated_bad_root_line_is_repaired(self):
+        broken = CLEAN.replace(
+            "    roots.append(_Path(raw_news).expanduser())\n",
+            "    roots.append(_Path(raw_news).expanduser())\n" + BAD_ROOTS_LINE,
+            1,
+        )
+        out, changes = _patch_session_media_delivery_v1(broken)
+        compile(out, "<session-media-repaired>", "exec")
+        self.assertNotIn(BAD_ROOTS_LINE, out)
+        self.assertEqual(1, out.count(ROOTS_LINE))
+        self.assertIn("session media delivery: media-output root fix", changes)
 
     def test_upgrade_path_reinserts_byte_identical(self):
         patched, _ = _patch_session_media_delivery_v1(CLEAN)
