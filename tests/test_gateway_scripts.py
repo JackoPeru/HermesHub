@@ -175,6 +175,7 @@ class GatewayScriptTests(unittest.TestCase):
         manager_flip: bool = False,
         backup_bundle_files: tuple[str, ...] | None = None,
         preexisting_backup_helper: bytes | None = None,
+        include_gateway_package: bool = True,
     ) -> dict[str, object]:
         version = "9.8.7"
         home = root / "home"
@@ -192,6 +193,11 @@ class GatewayScriptTests(unittest.TestCase):
         with tarfile.open(archive_path, "w:gz") as archive:
             for name in archive_files:
                 archive.add(SCRIPTS / name, arcname=f"bundle/{name}")
+            if include_gateway_package:
+                for source in sorted(GATEWAY_PACKAGE_PATH.rglob("*")):
+                    if source.is_file() and "__pycache__" not in source.parts and source.suffix != ".pyc":
+                        relative = source.relative_to(GATEWAY_PACKAGE_PATH).as_posix()
+                        archive.add(source, arcname=f"bundle/hermes_hub_gateway/{relative}")
             version_bytes = f"{version}\n".encode()
             version_info = tarfile.TarInfo("bundle/VERSION")
             version_info.size = len(version_bytes)
@@ -398,11 +404,23 @@ class GatewayScriptTests(unittest.TestCase):
                     fi
                     [ -n "$write_out" ] && printf '%s' "$manager_status"
                   elif [[ "$url" == */queue ]]; then
-                    if [ "$FAKE_COMFY_STATE" = "busy" ]; then
-                      printf '{"queue_running":{"1":{}},"queue_pending":[]}\n'
-                    else
-                      printf '{"queue_running":{},"queue_pending":[]}\n'
-                    fi
+                    case "$FAKE_COMFY_STATE" in
+                      busy)
+                        printf '{"queue_running":{"1":{}},"queue_pending":[]}\n'
+                        ;;
+                      unreachable)
+                        return 22
+                        ;;
+                      empty)
+                        :
+                        ;;
+                      malformed)
+                        printf '{not-json\n'
+                        ;;
+                      *)
+                        printf '{"queue_running":{},"queue_pending":[]}\n'
+                        ;;
+                    esac
                   else
                     return 22
                   fi
@@ -1343,6 +1361,18 @@ class GatewayScriptTests(unittest.TestCase):
             systemctl_log = Path(fixture["systemctl_log"]).read_text(encoding="utf-8")
             self.assertNotIn("enable hermes-hub-backup.timer", systemctl_log)
 
+    def test_updater_rejects_archive_without_gateway_package(self):
+        bash = find_bash()
+        if not bash:
+            self.skipTest("bash unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._prepare_updater_fixture(
+                Path(temporary), bash, probe_ok=True, include_gateway_package=False,
+            )
+            result = self._run_updater(bash, fixture, "--no-restart")
+            self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("missing hermes_hub_gateway", result.stdout + result.stderr)
+
     def test_updater_rejects_asset_url_outside_github_allowlist(self):
         bash = find_bash()
         if not bash:
@@ -2204,6 +2234,18 @@ class GatewayScriptTests(unittest.TestCase):
             fixture = self._prepare_updater_fixture(Path(temporary), bash, probe_ok=True, comfy_state="busy")
             result = self._run_updater(bash, fixture)
             self._assert_update_deferred(bash, fixture, result, reason_fragment="ComfyUI")
+
+    def test_updater_defers_when_comfy_queue_is_unreadable(self):
+        bash = find_bash()
+        if not bash:
+            self.skipTest("bash unavailable")
+        for state in ("unreachable", "empty", "malformed"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary:
+                fixture = self._prepare_updater_fixture(
+                    Path(temporary), bash, probe_ok=True, comfy_state=state,
+                )
+                result = self._run_updater(bash, fixture)
+                self._assert_update_deferred(bash, fixture, result, reason_fragment="ComfyUI")
 
     def test_updater_ignores_stale_lease_and_installs(self):
         bash = find_bash()

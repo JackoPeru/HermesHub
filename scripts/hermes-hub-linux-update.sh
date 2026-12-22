@@ -711,22 +711,30 @@ PY
 
 comfy_busy_reason() {
   local body
-  body="$(curl --fail --silent --connect-timeout 3 --max-time 8 "$COMFY_URL/queue" 2>/dev/null || true)"
-  if [ -z "$body" ]; then
+  if ! body="$(curl --fail --silent --connect-timeout 3 --max-time 8 "$COMFY_URL/queue" 2>/dev/null)"; then
+    printf 'ComfyUI queue unreadable'
     return 0
   fi
-  python3 - "$body" <<'PY' 2>/dev/null || true
+  if [ -z "$body" ]; then
+    printf 'ComfyUI queue response empty'
+    return 0
+  fi
+  python3 - "$body" <<'PY' || printf 'ComfyUI queue response invalid'
 import json
 import sys
 try:
     q = json.loads(sys.argv[1])
+    if not isinstance(q, dict):
+        raise ValueError("queue is not an object")
     running = q.get("queue_running") or {}
     pending = q.get("queue_pending") or []
+    if not isinstance(running, dict) or not isinstance(pending, list):
+        raise ValueError("invalid queue shape")
     total = len(running) + len(pending)
     if total > 0:
         print("ComfyUI holds %d prompt(s)" % total)
 except Exception:
-    pass
+    print("ComfyUI queue response invalid")
 PY
   return 0
 }
@@ -1309,11 +1317,13 @@ for name in "${!FILE_MODE[@]}"; do
   install -m "${FILE_MODE[$name]}" "${FOUND_FILE[$name]}" "$STAGED_RELEASE/$name"
 done
 GATEWAY_PACKAGE_SOURCE="$(find "$EXTRACT_DIR" -type d -name hermes_hub_gateway -print -quit)"
-if [ -n "$GATEWAY_PACKAGE_SOURCE" ] && [ -f "$GATEWAY_PACKAGE_SOURCE/infrastructure/runtime_store.py" ]; then
-  cp -a "$GATEWAY_PACKAGE_SOURCE" "$STAGED_RELEASE/hermes_hub_gateway"
-  find "$STAGED_RELEASE/hermes_hub_gateway" -type d -name __pycache__ -prune -exec rm -rf {} +
-  find "$STAGED_RELEASE/hermes_hub_gateway" -type f -name '*.pyc' -delete
+if [ -z "$GATEWAY_PACKAGE_SOURCE" ] || [ ! -f "$GATEWAY_PACKAGE_SOURCE/infrastructure/runtime_store.py" ]; then
+  echo "ERROR: release archive is missing hermes_hub_gateway/infrastructure/runtime_store.py" >&2
+  exit 1
 fi
+cp -a "$GATEWAY_PACKAGE_SOURCE" "$STAGED_RELEASE/hermes_hub_gateway"
+find "$STAGED_RELEASE/hermes_hub_gateway" -type d -name __pycache__ -prune -exec rm -rf {} +
+find "$STAGED_RELEASE/hermes_hub_gateway" -type f -name '*.pyc' -delete
 printf '%s\n' "$LATEST_VERSION" > "$STAGED_RELEASE/VERSION"
 python3 -m py_compile "$STAGED_RELEASE/patch-hermes-gateway-native.py"
 

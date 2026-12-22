@@ -11631,6 +11631,8 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
 
     text, session_home_changes = _patch_session_home_v1(text)
     changes.extend(session_home_changes)
+    text, parity_changes = _patch_parity_routes_v1(text)
+    changes.extend(parity_changes)
 
     return text, openai_routes_text, changes
 
@@ -12425,6 +12427,127 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         text = text.replace(anchor, helpers + anchor, 1)
         changes.append("device security helpers")
 
+    followups_handler = r'''    async def _handle_run_followups(self, request: "web.Request") -> "web.Response":
+        """Best-effort next-turn suggestions for client follow-up chips.
+
+        Reads the finished run's goal (resume store) + output (run status), asks
+        the gateway's own chat route for up to 3 short follow-ups, caches per run.
+        Never errors at the client: an empty list is the honest failure mode.
+        """
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        run_id = str(request.match_info.get("run_id") or "")[:64]
+        if not run_id:
+            return web.json_response({"followups": []}, status=400)
+        cache = getattr(self, "_hermes_hub_followups_cache", None)
+        if cache is None:
+            cache = self._hermes_hub_followups_cache = {}
+        hit = cache.get(run_id)
+        if hit is not None:
+            return web.json_response({"followups": hit})
+        status_row = dict(getattr(self, "_run_statuses", {}).get(run_id) or {})
+        if status_row.get("status") != "completed":
+            return web.json_response({"followups": []})
+        output = str(status_row.get("output") or "")[:1500]
+        goal = ""
+        try:
+            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
+            if store is not None:
+                goal = str((store.get(run_id) or {}).get("user_goal") or "")[:800]
+        except Exception:
+            pass
+        if not goal:
+            session_id = str(status_row.get("session_id") or "")
+            if session_id:
+                try:
+                    store = self._store_beside(await self._ensure_store_async())
+                    if store is not None:
+                        rows = await store.aio.messages.read_conversation(session_id)
+                        history = [m.as_openai_message() for m in rows]
+                        goal = next(
+                            (str(m.get("content") or "") for m in reversed(history)
+                             if m.get("role") == "user" and str(m.get("content") or "").strip()),
+                            "",
+                        )[:800]
+                except Exception:
+                    logger.debug("[hub] followups goal read failed", exc_info=True)
+        if not output and not goal:
+            return web.json_response({"followups": []})
+        prompt = (
+            "You suggest follow-up messages. Given this exchange, write up to 3 short "
+            "prompts the user might plausibly send next. Same language as the user, "
+            "max 10 words each. Output ONLY a JSON array of strings, no prose.\n"
+            f"USER ASKED: {goal or '(unknown)'}\n"
+            f"ASSISTANT ANSWERED: {output}"
+        )
+        followups: list = []
+        internal_sid = ""
+        try:
+            import aiohttp as _aio
+
+            path = request.path
+            cut = path.find("/v1/runs/")
+            prefix = path[:cut] if cut > 0 else ""
+            url = f"http://127.0.0.1:{request.url.port or 80}{prefix}/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            auth = request.headers.get("Authorization")
+            if auth:
+                headers["Authorization"] = auth
+            timeout = _aio.ClientTimeout(total=20)
+            async with _aio.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    url,
+                    json={
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 220,
+                        "temperature": 0.7,
+                        # Same fast-path shape the jarvis reactor uses: reasoning
+                        # burns the whole budget in thinking and returns an empty
+                        # body (observed: 12s timeout, chips never rendered).
+                        "reasoning_effort": "off",
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "stream": False,
+                    },
+                    headers=headers,
+                ) as resp:
+                    internal_sid = resp.headers.get("X-Hermes-Session-Id", "").strip()
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        text = str(
+                            (((payload.get("choices") or [{}])[0].get("message") or {})
+                             .get("content") or ""))
+                        import json as _json
+                        import re as _re
+
+                        found = _re.search(r"\[.*\]", text, _re.S)
+                        if found:
+                            arr = _json.loads(found.group(0))
+                            if isinstance(arr, list):
+                                followups = [
+                                    str(item).strip()[:120]
+                                    for item in arr[:3]
+                                    if isinstance(item, (str, int, float)) and str(item).strip()
+                                ][:3]
+        except Exception:
+            logger.debug("[hub] followups generation failed", exc_info=True)
+            return web.json_response({"followups": []})
+        finally:
+            # La chiamata interna a /v1/chat/completions crea una sessione API:
+            # la nascondiamo, altrimenti compare in elenco come una chat vera.
+            if internal_sid and internal_sid != str(status_row.get("session_id") or ""):
+                try:
+                    store = self._store_beside(await self._ensure_store_async())
+                    if store is not None:
+                        await store.aio.sessions.set_hidden(internal_sid, True)
+                except Exception:
+                    logger.debug("[hub] followups session hide failed", exc_info=True)
+        if len(cache) > 32:
+            cache.pop(next(iter(cache)))
+        cache[run_id] = followups
+        return web.json_response({"followups": followups})
+
+'''
     if "async def _handle_hub_devices" not in text:
         handlers = r'''    async def _handle_hub_devices(self, request: "web.Request") -> "web.Response":
         auth_error = self._check_auth(request)
@@ -12620,103 +12743,25 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         result = await _hermes_hub_fanout_job_notify(job)
         return web.json_response(result)
 
-    async def _handle_run_followups(self, request: "web.Request") -> "web.Response":
-        """Best-effort next-turn suggestions for client follow-up chips.
-
-        Reads the finished run's goal (resume store) + output (run status), asks
-        the gateway's own chat route for up to 3 short follow-ups, caches per run.
-        Never errors at the client: an empty list is the honest failure mode.
-        """
-        auth_error = self._check_auth(request)
-        if auth_error is not None:
-            return auth_error
-        run_id = str(request.match_info.get("run_id") or "")[:64]
-        if not run_id:
-            return web.json_response({"followups": []}, status=400)
-        cache = getattr(self, "_hermes_hub_followups_cache", None)
-        if cache is None:
-            cache = self._hermes_hub_followups_cache = {}
-        hit = cache.get(run_id)
-        if hit is not None:
-            return web.json_response({"followups": hit})
-        status_row = dict(getattr(self, "_run_statuses", {}).get(run_id) or {})
-        if status_row.get("status") != "completed":
-            return web.json_response({"followups": []})
-        output = str(status_row.get("output") or "")[:1500]
-        goal = ""
-        try:
-            store = getattr(_api_runs, "_HERMES_RUN_RESUME_STORE", None)
-            if store is not None:
-                goal = str((store.get(run_id) or {}).get("user_goal") or "")[:800]
-        except Exception:
-            pass
-        if not output and not goal:
-            return web.json_response({"followups": []})
-        prompt = (
-            "You suggest follow-up messages. Given this exchange, write up to 3 short "
-            "prompts the user might plausibly send next. Same language as the user, "
-            "max 10 words each. Output ONLY a JSON array of strings, no prose.\n"
-            f"USER ASKED: {goal or '(unknown)'}\n"
-            f"ASSISTANT ANSWERED: {output}"
-        )
-        followups: list = []
-        try:
-            import aiohttp as _aio
-
-            path = request.path
-            cut = path.find("/v1/runs/")
-            prefix = path[:cut] if cut > 0 else ""
-            url = f"http://127.0.0.1:{request.url.port or 80}{prefix}/v1/chat/completions"
-            headers = {"Content-Type": "application/json"}
-            auth = request.headers.get("Authorization")
-            if auth:
-                headers["Authorization"] = auth
-            timeout = _aio.ClientTimeout(total=20)
-            async with _aio.ClientSession(timeout=timeout) as session:
-                async with session.post(
-                    url,
-                    json={
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 220,
-                        "temperature": 0.7,
-                        # Same fast-path shape the jarvis reactor uses: reasoning
-                        # burns the whole budget in thinking and returns an empty
-                        # body (observed: 12s timeout, chips never rendered).
-                        "reasoning_effort": "off",
-                        "chat_template_kwargs": {"enable_thinking": False},
-                        "stream": False,
-                    },
-                    headers=headers,
-                ) as resp:
-                    if resp.status == 200:
-                        payload = await resp.json()
-                        text = str(
-                            (((payload.get("choices") or [{}])[0].get("message") or {})
-                             .get("content") or ""))
-                        import json as _json
-                        import re as _re
-
-                        found = _re.search(r"\\[.*\\]", text, _re.S)
-                        if found:
-                            arr = _json.loads(found.group(0))
-                            if isinstance(arr, list):
-                                followups = [
-                                    str(item).strip()[:120]
-                                    for item in arr[:3]
-                                    if isinstance(item, (str, int, float)) and str(item).strip()
-                                ][:3]
-        except Exception:
-            logger.debug("[hub] followups generation failed", exc_info=True)
-            return web.json_response({"followups": []})
-        if len(cache) > 32:
-            cache.pop(next(iter(cache)))
-        cache[run_id] = followups
-        return web.json_response({"followups": followups})
-
     async def _handle_models(self, request: "web.Request") -> "web.Response":'''
         anchor = handlers_anchor
         text = text.replace(anchor, handlers, 1)
         changes.append("device security handlers")
+
+    # Upgrade-safe: il blocco grande e' insert-one-shot. Il metodo follow-up
+    # va rigenerato anche su gateway gia' patchati (regex + sessione interna).
+    followups_pattern = re.compile(
+        r"(?ms)^    async def _handle_run_followups\(.*?(?=^    (?:async )?def |^    @|\Z)"
+    )
+    previous_text = text
+    text, _ = followups_pattern.subn(
+        lambda _: followups_handler, text, count=1
+    )
+    if text != previous_text:
+        changes.append("followups handler upgrade")
+    elif "    async def _handle_run_followups" not in text:
+        text = text.replace(handlers_anchor, followups_handler + handlers_anchor, 1)
+        changes.append("followups handler insert")
 
     # Regione propria DOPO il blocco route dinamiche (che viene rigenerato
     # a ogni passata: righe estranee dentro sparirebbero e la seconda
@@ -13126,6 +13171,61 @@ def _patch_bot_chat_discovery_v1(text: str) -> tuple[str, list[str]]:
     if routes_changed:
         changes.append("bot chat discovery route")
     return text, changes
+
+
+_PARITY_ROUTES_BEGIN = "        # HERMES_HUB_PARITY_ROUTES_BEGIN"
+_PARITY_ROUTES_END = "        # HERMES_HUB_PARITY_ROUTES_END"
+
+
+def _patch_parity_routes_v1(text: str) -> tuple[str, list[str]]:
+    """Registra il bridge parity una volta, rigenerandolo a ogni patch pass."""
+    original = text
+    begin_token = _PARITY_ROUTES_BEGIN.strip()
+    end_token = _PARITY_ROUTES_END.strip()
+    if begin_token in text or end_token in text:
+        if text.count(begin_token) != 1 or text.count(end_token) != 1:
+            raise PatchError("Ambiguous Hermes parity routes markers")
+        lines = text.splitlines(keepends=True)
+        begins = [index for index, line in enumerate(lines) if begin_token in line]
+        ends = [index for index, line in enumerate(lines) if end_token in line]
+        if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+            raise PatchError("Ambiguous Hermes parity routes markers")
+        text = "".join(lines[:begins[0]] + lines[ends[0] + 1:])
+
+    import_statement = "from hermes_hub_gateway.parity_routes import parity_routes as _hermes_parity_routes"
+    dynamic_block = (
+        _PARITY_ROUTES_BEGIN + "\n" + "        " + import_statement + "\n"
+        + "        routes.extend(_hermes_parity_routes(self))\n"
+        + _PARITY_ROUTES_END + "\n"
+    )
+
+    route_table = text.find("def _http_route_table")
+    if route_table >= 0:
+        anchor = text.find("        return routes\n", route_table)
+        if anchor >= 0:
+            patched = text[:anchor] + dynamic_block + text[anchor:]
+            return (patched, ["Hermes parity routes"]) if patched != original else (original, [])
+
+    # Legacy layout: routes are registered directly on the aiohttp application.
+    connect = text.find("async def connect(")
+    if connect >= 0:
+        anchor = text.find('            self._app["api_server_adapter"] = self', connect)
+        if anchor >= 0:
+            line_end = text.find("\n", anchor)
+            if line_end < 0:
+                line_end = len(text)
+            anchor_line = text[anchor:line_end]
+            indent = anchor_line[:len(anchor_line) - len(anchor_line.lstrip())]
+            legacy_block = (
+                indent + begin_token + "\n" + indent + import_statement + "\n"
+                + indent + "for _hermes_method, _hermes_path, _hermes_handler in _hermes_parity_routes(self):\n"
+                + indent + "    self._app.router.add_route(_hermes_method, _hermes_path, _hermes_handler)\n"
+                + indent + end_token + "\n"
+            )
+            patched = text[:anchor] + legacy_block + text[anchor:]
+            return (patched, ["Hermes parity routes"]) if patched != original else (original, [])
+
+    raise PatchError("Patch anchor not found: Hermes parity routes")
 
 
 def _patch_text(text: str) -> tuple[str, list[str]]:

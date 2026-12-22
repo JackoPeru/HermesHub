@@ -4,4 +4,6 @@ Pillow>=10.4,<13
 # test_device_signature signs/verifies with real Ed25519 keys.
 cryptography>=41,<47
 PyYAML==6.0.3
+aiohttp==3.14.5
+fastapi==0.133.1
 ruff==0.15.21
