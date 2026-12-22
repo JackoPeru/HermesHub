@@ -653,7 +653,7 @@ class JarvisGatewayPatchTests(unittest.IsolatedAsyncioTestCase):
             / "chat"
             / "VoiceModeScreen.kt"
         ).read_text(encoding="utf-8")
-        self.assertIn("VoiceEndSilenceMillis = 420L", voice)
+        self.assertIn("VoiceEndSilenceMillis = 1_000L", voice)
         self.assertIn('.put("stream", true)', voice)
         self.assertIn("application/vnd.hermes.framed-wav", voice)
 
