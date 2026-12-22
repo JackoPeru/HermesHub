@@ -20,6 +20,12 @@ class HermesPushService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
+        // Push inbox hub: payload opaco (solo id). Il worker scarica testo,
+        // run e artifact dal gateway e posta la notifica ricca con deep link.
+        if (data["n"].orEmpty().isNotBlank()) {
+            scheduleHermesNoticeFetch(this)
+            return
+        }
         val jobId = data["job_id"].orEmpty()
         val status = data["status"].orEmpty()
         val title = message.notification?.title ?: "HermesHub"
@@ -37,6 +43,7 @@ class HermesPushService : FirebaseMessagingService() {
             action = android.content.Intent.ACTION_MAIN
             addCategory(android.content.Intent.CATEGORY_LAUNCHER)
             flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            putExtra(EXTRA_HERMES_OPEN_TAB, if (jobId.isNotBlank()) "video" else "notifications")
             if (jobId.isNotBlank()) putExtra("hermes_job_id", jobId)
         }
         val pending = PendingIntent.getActivity(

@@ -80,6 +80,7 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
     // early-return), cosi scroll e miniature non si perdono. Al cambio
     // cartella il viewer si chiude (l'id non apparterra piu alla lista).
     var viewerId by remember { mutableStateOf<String?>(null) }
+    var selectedVideo by remember { mutableStateOf<ImageLibraryItem?>(null) }
     var isDownloading by remember { mutableStateOf(false) }
     // Chiavi MAI sul main: KeyStore bloccante, arrivano in IO e la lista
     // si ricarica all'arrivo (managerKey nelle chiavi dell'effect).
@@ -109,16 +110,30 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
         }
         status = result.status
     }
-    // Cambio cartella: chiudi eventuale viewer (foto di un'altra lista).
+    // Cambio cartella: chiudi eventuale viewer (foto/video di un'altra lista).
     LaunchedEffect(currentPath) {
         viewerId = null
+        selectedVideo = null
     }
 
-    val viewingIndex = viewerId?.let { id -> items.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+    val imageItems = remember(items) { items.filter { isBrowsableImage(it.filename, it.mimeType) } }
+    val videoItems = remember(items) { items.filter { isBrowsableVideo(it.filename, it.mimeType) } }
+    val video = selectedVideo
+    if (video != null) {
+        BackHandler { selectedVideo = null }
+        VideoWatchScreen(
+            context = context,
+            settings = settings,
+            item = video.toVideoLibraryItem(),
+            onBack = { selectedVideo = null }
+        )
+        return
+    }
+    val viewingIndex = viewerId?.let { id -> imageItems.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
     if (viewingIndex != null) {
         BackHandler { viewerId = null }
         ChatImageGalleryDialog(
-            items = items,
+            items = imageItems,
             initialIndex = viewingIndex,
             settings = settings,
             apiKey = apiKey,
@@ -171,7 +186,7 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
                     Icon(Icons.Rounded.Image, contentDescription = null, tint = AppColors.Accent, modifier = Modifier.size(24.dp))
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Hermes Immagini", color = Color.White, fontSize = AppleType.ScreenTitle, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Hermes Foto e video", color = Color.White, fontSize = AppleType.ScreenTitle, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(status, color = AppColors.Muted, fontSize = AppleType.HeroSubtitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -263,6 +278,19 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
                 }
             }
         }
+        if (videoItems.isNotEmpty()) {
+            item {
+                Text("VIDEO", color = AppColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            }
+            items(videoItems, key = { "video|" + it.folder + "|" + it.id }) { item ->
+                VideoFeedCard(
+                    settings = settings,
+                    item = item.toVideoLibraryItem(),
+                    apiKey = apiKey,
+                    onClick = { selectedVideo = item }
+                )
+            }
+        }
         if (items.isEmpty() && folders.isEmpty()) {
             item {
                 AppleGlass(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
@@ -274,7 +302,7 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
                         Icon(Icons.Rounded.Image, contentDescription = null, tint = AppColors.Faint, modifier = Modifier.size(40.dp))
                         Text("Niente qui", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                         Text(
-                            text = "Entra in una cartella o genera immagini con Hermes.",
+                            text = "Entra in una cartella o genera foto e video con Hermes.",
                             color = AppColors.Muted,
                             fontSize = 13.sp,
                             textAlign = TextAlign.Center
@@ -306,12 +334,12 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
                     }
                 }
             }
-        } else if (items.isNotEmpty()) {
+        } else if (imageItems.isNotEmpty()) {
             item {
                 Text("FOTO", color = AppColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
             }
         }
-        items(items.chunked(2), key = { row -> row.joinToString("|") { it.folder + "#" + it.id } }) { row ->
+        items(imageItems.chunked(2), key = { row -> row.joinToString("|") { it.folder + "#" + it.id } }) { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -335,4 +363,19 @@ internal fun ImageScreen(context: Context, settings: AppSettings, onOpenChatProm
 
 internal fun folderLabel(folder: String): String =
     folder.substringAfterLast('/').substringAfterLast('\\').takeIf { it.isNotBlank() } ?: "Principale"
+
+private fun ImageLibraryItem.toVideoLibraryItem(): VideoLibraryItem = VideoLibraryItem(
+    id = id,
+    title = title,
+    filename = filename,
+    mediaUrl = mediaUrl,
+    playbackUrl = "",
+    compatUrl = "",
+    thumbnailUrl = "",
+    path = path,
+    mimeType = mimeType.ifBlank { "video/*" },
+    sizeBytes = sizeBytes,
+    durationMs = 0L,
+    modifiedAt = modifiedAt
+)
 

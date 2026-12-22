@@ -40,6 +40,20 @@ fun scheduleHermesNotificationWorker(context: Context) {
     )
 }
 
+/** Push hub (data-only): sveglia il worker che scarica la notifica reale. */
+fun scheduleHermesNoticeFetch(context: Context) {
+    val request = OneTimeWorkRequestBuilder<HermesNotificationWorker>()
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .build()
+    runCatching {
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            "hermes_notice_push",
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
+}
+
 /**
  * Fallback one-shot per Doze: quando il polling del service rileva
  * PowerManager.isDeviceIdleMode, registra questo lavoro così il controllo

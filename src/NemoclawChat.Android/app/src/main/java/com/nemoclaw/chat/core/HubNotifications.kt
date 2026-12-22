@@ -128,7 +128,11 @@ internal fun showHermesSystemNotification(context: Context, item: HubNotificatio
     ) {
         return false
     }
-    val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    val intent = Intent(context, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        putExtra(EXTRA_HERMES_OPEN_TAB, "notifications")
+        putExtra(EXTRA_HERMES_NOTIFICATION_ID, item.id)
+    }
     val pending = PendingIntent.getActivity(
         context,
         item.id.hashCode(),

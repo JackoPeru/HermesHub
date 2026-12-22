@@ -1,6 +1,8 @@
 package com.nemoclaw.chat
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageBrowseTest {
@@ -62,5 +64,31 @@ class ImageBrowseTest {
         assertEquals(false, isBrowsableImage("note.txt", ""))
         assertEquals(false, isBrowsableImage("senza-estensione", ""))
         assertEquals(false, isBrowsableImage("senza-estensione", "video/mp4"))
+    }
+
+    @Test
+    fun isBrowsableVideoKeepsOnlyVideos() {
+        assertTrue(isBrowsableVideo("clip.mp4", ""))
+        assertTrue(isBrowsableVideo("CLIP.WEBM", ""))
+        assertTrue(isBrowsableVideo("movie.mov", ""))
+        assertTrue(isBrowsableVideo("movie.mkv", ""))
+        assertTrue(isBrowsableVideo("movie.m4v", ""))
+        assertTrue(isBrowsableVideo("movie.avi", ""))
+        assertTrue(isBrowsableVideo("movie.wmv", ""))
+        assertTrue(isBrowsableVideo("movie.flv", ""))
+        assertTrue(isBrowsableVideo("movie.ts", ""))
+        assertTrue(isBrowsableVideo("senza-estensione", "video/mp4"))
+        assertFalse(isBrowsableVideo("foto.jpg", "image/jpeg"))
+        assertFalse(isBrowsableVideo("doc.pdf", "application/pdf"))
+        assertFalse(isBrowsableVideo("note.txt", ""))
+        assertFalse(isBrowsableVideo("senza-estensione", ""))
+    }
+
+    @Test
+    fun isBrowsableMediaKeepsPhotosAndVideos() {
+        assertTrue(isBrowsableMedia("foto.jpg", ""))
+        assertTrue(isBrowsableMedia("clip.mp4", ""))
+        assertFalse(isBrowsableMedia("doc.pdf", "application/pdf"))
+        assertFalse(isBrowsableMedia("note.txt", ""))
     }
 }

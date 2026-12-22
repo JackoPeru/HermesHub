@@ -33,13 +33,25 @@ internal fun defaultImageStartPath(imageLibraryPath: String, extraPaths: List<St
     }.trim().ifBlank { DEFAULT_IMAGE_LIBRARY_PATH }
 
 private val BROWSABLE_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif")
+private val BROWSABLE_VIDEO_EXTENSIONS = setOf("mp4", "webm", "mov", "mkv", "m4v", "avi", "wmv", "flv", "ts")
 
-/** Solo immagini nel browser: mime image oppure estensione foto nota. Pura e testabile. */
+/** Solo immagini: mime image oppure estensione foto nota. Pura e testabile. */
 internal fun isBrowsableImage(filename: String, mimeType: String): Boolean {
     if (mimeType.trim().lowercase(java.util.Locale.ROOT).startsWith("image/")) return true
     val ext = filename.substringAfterLast('.', "").trim().lowercase(java.util.Locale.ROOT)
     return ext in BROWSABLE_IMAGE_EXTENSIONS
 }
+
+/** Video riproducibili nel browser media: mime video oppure estensione video nota. Pura e testabile. */
+internal fun isBrowsableVideo(filename: String, mimeType: String): Boolean {
+    if (mimeType.trim().lowercase(java.util.Locale.ROOT).startsWith("video/")) return true
+    val ext = filename.substringAfterLast('.', "").trim().lowercase(java.util.Locale.ROOT)
+    return ext in BROWSABLE_VIDEO_EXTENSIONS
+}
+
+/** Media del browser: foto o video. Pura e testabile. */
+internal fun isBrowsableMedia(filename: String, mimeType: String): Boolean =
+    isBrowsableImage(filename, mimeType) || isBrowsableVideo(filename, mimeType)
 
 /** Cartella del browser immagini (manager /browse, un livello). */
 internal data class ImageBrowseFolder(
@@ -74,7 +86,7 @@ internal fun browseSegments(currentPath: String): List<Pair<String, String>> {
 }
 
 /**
- * Sfoglia immagini via manager (/browse, un livello, solo immagini):
+ * Sfoglia foto e video via manager (/browse, un livello):
  * funziona col gateway attuale (il proxy /v1/media e live). I byte
  * arrivano dal proxy gateway con ?root= (doppio jail: manager + gateway).
  */
@@ -98,7 +110,7 @@ internal suspend fun loadImageBrowse(
         }.orEmpty()
         val response = httpGetResponse("$base/browse$query", managerKey)
         if (response.first == 401) {
-            return@withContext empty("Sfoglia immagini non autorizzato (HTTP 401): verifica la chiave API.")
+            return@withContext empty("Sfoglia media non autorizzato (HTTP 401): verifica la chiave API.")
         }
         if (response.first == 403) {
             return@withContext empty(
@@ -110,7 +122,7 @@ internal suspend fun loadImageBrowse(
             return@withContext empty("Cartella non trovata sul server.")
         }
         if (response.first !in 200..299) {
-            return@withContext empty("Sfoglia immagini HTTP ${response.first}: ${extractHumanError(response.second)}")
+            return@withContext empty("Sfoglia media HTTP ${response.first}: ${extractHumanError(response.second)}")
         }
         val body = response.second
         if (body.isBlank()) {
@@ -141,8 +153,8 @@ internal suspend fun loadImageBrowse(
                 val root = obj.optString("root", current)
                 if (id.isBlank() || filename.isBlank() || root.isBlank()) continue
                 val mime = obj.optString("mime_type", "image/*")
-                // Il browser mostra solo immagini: mai anteprime rotte da altri file.
-                if (!isBrowsableImage(filename, mime)) continue
+                // Il browser mostra foto e video; gli altri file restano fuori.
+                if (!isBrowsableMedia(filename, mime)) continue
                 add(
                     ImageLibraryItem(
                         id = id,
@@ -158,14 +170,22 @@ internal suspend fun loadImageBrowse(
                 )
             }
         }
+        val videos = items.count { isBrowsableVideo(it.filename, it.mimeType) }
+        val photos = items.size - videos
+        val itemLabel = when {
+            photos > 0 && videos > 0 -> "$photos foto, $videos video"
+            videos > 0 -> "$videos video"
+            photos > 0 -> "$photos foto"
+            else -> "0 elementi"
+        }
         val status = if (items.isEmpty() && folders.isEmpty()) {
             "Cartella vuota: ${current.ifBlank { "root server" }}."
         } else {
-            "${items.size} immagini, ${folders.size} cartelle in: ${current.ifBlank { "root server" }}"
+            "$itemLabel, ${folders.size} cartelle in: ${current.ifBlank { "root server" }}"
         }
         ImageBrowseResult(current, parent, folders, items, status, ok = true)
     } catch (ex: Exception) {
-        empty("Errore sfoglia immagini: ${ex.message ?: ex.javaClass.simpleName}")
+        empty("Errore sfoglia media: ${ex.message ?: ex.javaClass.simpleName}")
     }
 }
 

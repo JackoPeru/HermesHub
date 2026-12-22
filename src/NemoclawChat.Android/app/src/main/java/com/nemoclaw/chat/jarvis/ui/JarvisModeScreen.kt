@@ -71,6 +71,7 @@ import com.nemoclaw.chat.AppColors
 import com.nemoclaw.chat.AppSettings
 import com.nemoclaw.chat.BuildConfig
 import com.nemoclaw.chat.R
+import com.nemoclaw.chat.jarvis.JarvisChatEntry
 import com.nemoclaw.chat.jarvis.JarvisInitiativeMode
 import com.nemoclaw.chat.jarvis.JarvisSessionController
 import com.nemoclaw.chat.jarvis.meta.JarvisMetaSetupActivity
@@ -252,6 +253,16 @@ internal fun JarvisModeScreen(settings: AppSettings, apiKey: String?) {
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if (state.active && state.conversation.isNotEmpty()) {
+            item {
+                JarvisPanel(title = "Conversazione") {
+                    state.conversation.takeLast(14).forEach { entry ->
+                        JarvisChatBubble(entry)
                     }
                 }
             }
@@ -739,6 +750,35 @@ private fun JarvisStatusRow(label: String, value: String) {
                 .height(0.5.dp)
                 .background(Color.White.copy(alpha = 0.08f))
         )
+    }
+}
+
+@Composable
+private fun JarvisChatBubble(entry: JarvisChatEntry) {
+    val fromUser = entry.role == "user"
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (fromUser) Arrangement.End else Arrangement.Start
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.86f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    if (fromUser) AppColors.Accent.copy(alpha = 0.20f)
+                    else Color.White.copy(alpha = 0.06f)
+                )
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                if (fromUser) "Tu" else "Hermes",
+                color = if (fromUser) AppColors.Accent else AppColors.Muted,
+                fontSize = AppleType.Footnote,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(entry.text, color = Color.White, fontSize = AppleType.RowTitleSmall)
+        }
     }
 }
 

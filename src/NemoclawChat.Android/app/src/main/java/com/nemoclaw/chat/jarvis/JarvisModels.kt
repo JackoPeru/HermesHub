@@ -44,7 +44,14 @@ internal data class JarvisRemoteSession(
 internal data class JarvisTurnResult(
     val text: String,
     val route: String,
-    val totalLatencyMs: Long?
+    val totalLatencyMs: Long?,
+    val ignored: Boolean = false
+)
+
+internal data class JarvisChatEntry(
+    val role: String,
+    val text: String,
+    val timestampMillis: Long = System.currentTimeMillis()
 )
 
 internal data class JarvisEvent(
@@ -52,6 +59,8 @@ internal data class JarvisEvent(
     val type: String,
     val text: String?,
     val route: String?,
+    val mode: String? = null,
+    val status: String? = null,
     val observation: String?,
     val summary: String?,
     val situation: String?,
@@ -71,6 +80,8 @@ internal data class JarvisEvent(
                 type = body.optString("type").ifBlank { eventName ?: "message" },
                 text = body.optString("text").takeIf { it.isNotBlank() },
                 route = body.optString("route").takeIf { it.isNotBlank() },
+                mode = body.optString("mode").takeIf { it.isNotBlank() },
+                status = body.optString("status").takeIf { it.isNotBlank() },
                 observation = body.optString("observation").takeIf { it.isNotBlank() },
                 summary = body.optString("summary").takeIf { it.isNotBlank() },
                 situation = body.optString("situation").takeIf { it.isNotBlank() },
@@ -111,5 +122,6 @@ internal data class JarvisUiState(
     val feedbackStatus: String? = null,
     val lastLatencyMs: Long? = null,
     val transcript: String? = null,
+    val conversation: List<JarvisChatEntry> = emptyList(),
     val error: String? = null
 )

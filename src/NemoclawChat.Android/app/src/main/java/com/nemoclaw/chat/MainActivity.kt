@@ -112,6 +112,12 @@ class MainActivity : FragmentActivity() {
             !intent.getStringExtra("notification_reply").isNullOrBlank() -> {
                 IncomingIntentBus.publish(prompt = intent.getStringExtra("notification_reply").orEmpty())
             }
+            !intent.getStringExtra(EXTRA_HERMES_OPEN_TAB).isNullOrBlank() -> {
+                IncomingIntentBus.publish(
+                    tab = intent.getStringExtra(EXTRA_HERMES_OPEN_TAB).orEmpty(),
+                    notificationId = intent.getStringExtra(EXTRA_HERMES_NOTIFICATION_ID).orEmpty()
+                )
+            }
             uri?.scheme == "hermes-hub" -> {
                 val parsed = parseHermesDeepLink(uri.toString())
                 if (parsed == null) {
@@ -159,7 +165,8 @@ internal data class IncomingIntentRequest(
     val prompt: String = "",
     val uri: String = "",
     val conversationId: String = "",
-    val tab: String = ""
+    val tab: String = "",
+    val notificationId: String = ""
 )
 
 internal data class LoadedGatewaySecret(val value: String?)
@@ -172,11 +179,15 @@ internal object IncomingIntentBus {
         prompt: String = "",
         uri: String = "",
         conversationId: String = "",
-        tab: String = ""
+        tab: String = "",
+        notificationId: String = ""
     ) {
-        request = IncomingIntentRequest(System.nanoTime(), prompt, uri, conversationId, tab)
+        request = IncomingIntentRequest(System.nanoTime(), prompt, uri, conversationId, tab, notificationId)
     }
 }
+
+internal const val EXTRA_HERMES_OPEN_TAB = "hermes_open_tab"
+internal const val EXTRA_HERMES_NOTIFICATION_ID = "hermes_notification_id"
 
 internal const val TAG_HERMES_DEEPLINK = "HermesDeepLink"
 

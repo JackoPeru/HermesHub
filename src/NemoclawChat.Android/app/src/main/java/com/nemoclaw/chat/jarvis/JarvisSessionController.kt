@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.nemoclaw.chat.AppSettings
 import com.nemoclaw.chat.VoiceTurnController
+import com.nemoclaw.chat.WaitingTonePlayer
 import com.nemoclaw.chat.captureVoiceUtterance
 import com.nemoclaw.chat.captureVoiceUtteranceFromPcm
 import com.nemoclaw.chat.loadVoiceProfile
@@ -56,6 +57,9 @@ internal object JarvisSessionController {
     private var glassesAudioChannel: Channel<ByteArray>? = null
     private var glassesAudioJob: Job? = null
     private var speechJob: Job? = null
+    private var bargeInJob: Job? = null
+    private var bargeInChannel: Channel<File>? = null
+    private var waitingTone: WaitingTonePlayer? = null
     private var source: JarvisFrameSource? = null
     private var preferPhoneDebug = false
     private var reconnectAttempts = 0
@@ -207,6 +211,8 @@ internal object JarvisSessionController {
         )
         settings = configuredSettings
         apiKey = configuredApiKey
+        waitingTone = WaitingTonePlayer(context.applicationContext)
+        bargeInChannel = Channel(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         try {
             val gateway = JarvisGatewayApi(configuredSettings.gatewayUrl, configuredApiKey)
             api = gateway
@@ -450,6 +456,9 @@ internal object JarvisSessionController {
                             awaitingFollowup = event.openLoop
                         )
                         "assistant.speak" -> if (event.autonomous && !event.text.isNullOrBlank()) {
+                            if (event.route != "system" && event.route != "thinking") {
+                                appendChat("assistant", event.text)
+                            }
                             lifecycle.tryTransition(JarvisLifecycleEvent.RESPONSE_READY)
                             _state.value = _state.value.copy(
                                 lastInterventionText = event.text,
@@ -464,6 +473,13 @@ internal object JarvisSessionController {
                         "feedback.updated" -> _state.value = _state.value.copy(
                             feedbackStatus = "Feedback acquisito"
                         )
+                        "session.updated" -> {
+                            val nextMode = event.mode?.let { JarvisInitiativeMode.fromWire(it) }
+                            _state.value = _state.value.copy(
+                                initiativeMode = nextMode ?: _state.value.initiativeMode,
+                                phase = if (event.status == "paused") JarvisPhase.PAUSED else _state.value.phase
+                            )
+                        }
                         "session.paused" -> _state.value = _state.value.copy(phase = JarvisPhase.PAUSED, visionActive = false)
                         "session.error" -> _state.value = _state.value.copy(
                             error = listOfNotNull(event.errorCode, event.errorMessage).joinToString(": ")
@@ -485,6 +501,15 @@ internal object JarvisSessionController {
         }
     }
 
+    private fun appendChat(role: String, text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val current = _state.value
+        _state.value = current.copy(
+            conversation = (current.conversation + JarvisChatEntry(role, clean)).takeLast(40)
+        )
+    }
+
     private suspend fun voiceLoop(
         context: Context,
         gateway: JarvisGatewayApi,
@@ -497,20 +522,25 @@ internal object JarvisSessionController {
                 delay(100)
                 continue
             }
-            var recording: File? = null
+            val bargeRecording = bargeInChannel?.tryReceive()?.getOrNull()
+            val fromBarge = bargeRecording != null
+            var recording: File? = bargeRecording
             try {
-                val capture = controllerScope.async {
-                    val glasses = glassesAudioChannel
-                    if (glasses != null) {
-                        captureVoiceUtteranceFromPcm(context, frames = glasses)
-                    } else {
-                        captureVoiceUtterance(context)
+                if (recording == null) {
+                    val capture = controllerScope.async {
+                        val glasses = glassesAudioChannel
+                        if (glasses != null) {
+                            captureVoiceUtteranceFromPcm(context, frames = glasses)
+                        } else {
+                            captureVoiceUtterance(context)
+                        }
                     }
+                    VoiceTurnController.job = capture
+                    recording = capture.await()
+                    if (VoiceTurnController.job === capture) VoiceTurnController.job = null
                 }
-                VoiceTurnController.job = capture
-                recording = capture.await()
-                if (VoiceTurnController.job === capture) VoiceTurnController.job = null
                 if (recording == null) continue
+                waitingTone?.start()
                 val transcript = transcribeVoiceFile(
                     configuredSettings,
                     configuredApiKey,
@@ -519,13 +549,19 @@ internal object JarvisSessionController {
                 )
                 if (transcript.isBlank()) continue
                 lifecycle.tryTransition(JarvisLifecycleEvent.PROCESSING_STARTED)
-                _state.value = _state.value.copy(transcript = transcript, currentModel = "Routing", error = null)
-                val turn = gateway.sendTurn(sessionId, transcript)
+                val turn = gateway.sendTurn(sessionId, transcript, barge = fromBarge)
+                if (turn.ignored) {
+                    lifecycle.tryTransition(JarvisLifecycleEvent.OBSERVATION_COMPLETE)
+                    continue
+                }
                 _state.value = _state.value.copy(
+                    transcript = transcript,
                     currentModel = modelLabel(turn.route),
                     lastLatencyMs = turn.totalLatencyMs
                 )
                 if (turn.text.isNotBlank()) {
+                    appendChat("user", transcript)
+                    appendChat("assistant", turn.text)
                     lifecycle.tryTransition(JarvisLifecycleEvent.RESPONSE_READY)
                     speak(context, gateway, sessionId, configuredSettings, configuredApiKey, turn.text)
                 } else {
@@ -539,6 +575,7 @@ internal object JarvisSessionController {
                     delay(1_000)
                 }
             } finally {
+                waitingTone?.stop()
                 recording?.delete()
             }
         }
@@ -557,18 +594,65 @@ internal object JarvisSessionController {
         VoiceTurnController.job?.cancel()
         runCatching { gateway.patchSession(sessionId, speaking = true) }
         val profile = loadVoiceProfile(context, configuredSettings.activeProjectId)
+        var speechJob: Job? = null
+        var bargeJob: Job? = null
+        val bargeTriggered = AtomicBoolean(false)
         try {
-            synthesizeAndPlayVoiceStream(
-                context,
-                configuredSettings,
-                configuredApiKey,
-                text,
-                profile.voice,
-                profile.speed.toDouble()
-            ) {
-                _state.value = _state.value.copy(currentModel = "TTS")
+            speechJob = controllerScope.launch {
+                synthesizeAndPlayVoiceStream(
+                    context,
+                    configuredSettings,
+                    configuredApiKey,
+                    text,
+                    profile.voice,
+                    profile.speed.toDouble()
+                ) {
+                    if (bargeJob == null && bargeInChannel != null) {
+                        val glasses = glassesAudioChannel
+                        bargeJob = controllerScope.launch {
+                            val file = if (glasses != null) {
+                                captureVoiceUtteranceFromPcm(
+                                    context,
+                                    sensitivity = 1.4f,
+                                    frames = glasses,
+                                    onSpeechStarted = {
+                                        bargeTriggered.set(true)
+                                        speechJob?.cancel()
+                                    }
+                                )
+                            } else {
+                                captureVoiceUtterance(
+                                    context,
+                                    sensitivity = 1.4f,
+                                    onSpeechStarted = {
+                                        bargeTriggered.set(true)
+                                        speechJob?.cancel()
+                                    }
+                                )
+                            }
+                            if (file != null) {
+                                val sent = bargeInChannel?.trySend(file)?.isSuccess == true
+                                if (!sent) file.delete()
+                            }
+                        }
+                        bargeInJob = bargeJob
+                    }
+                    waitingTone?.stop()
+                    _state.value = _state.value.copy(currentModel = "TTS")
+                }
+            }
+            speechJob.join()
+            val barge = bargeJob
+            if (barge != null) {
+                if (bargeTriggered.get()) {
+                    barge.join()
+                } else if (barge.isActive) {
+                    barge.cancel()
+                }
             }
         } finally {
+            if (speechJob?.isActive == true) speechJob.cancel()
+            bargeInJob = null
             runCatching { gateway.patchSession(sessionId, speaking = false) }
             speaking.set(false)
             lifecycle.tryTransition(JarvisLifecycleEvent.SPEECH_COMPLETE)
@@ -670,8 +754,14 @@ internal object JarvisSessionController {
         glassesAudioChannel = null
         speechJob?.cancelAndJoin()
         speechJob = null
+        bargeInJob?.cancelAndJoin()
+        bargeInJob = null
+        bargeInChannel?.close()
+        bargeInChannel = null
         sessionJob?.cancelAndJoin()
         sessionJob = null
+        waitingTone?.release()
+        waitingTone = null
         runCatching { source?.stop() }
         source = null
         reconnectAttempts = 0

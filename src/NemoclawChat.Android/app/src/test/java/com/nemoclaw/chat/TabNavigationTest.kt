@@ -34,6 +34,8 @@ class TabNavigationTest {
         assertEquals(Tab.Jarvis, tabForIncomingRoute("jarvis"))
         assertEquals(Tab.Server, tabForIncomingRoute("chat"))
         assertEquals(Tab.Bots, tabForIncomingRoute("bots"))
+        assertEquals(Tab.Notifications, tabForIncomingRoute("notifications"))
+        assertEquals(Tab.Video, tabForIncomingRoute("video"))
         assertEquals(Tab.Server, tabForIncomingRoute("unknown"))
         assertEquals(Tab.Server, tabForIncomingRoute(""))
     }
