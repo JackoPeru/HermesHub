@@ -128,7 +128,8 @@ private const val VoiceSampleRate = 16_000
 private const val VoiceFrameMillis = 20
 private const val VoiceFrameBytes = VoiceSampleRate * VoiceFrameMillis / 1000 * 2
 private const val VoicePreRollFrames = 15
-private const val VoiceEndSilenceMillis = 420L
+// 1 s: le pause naturali non devono spezzare la frase (era 420 ms).
+private const val VoiceEndSilenceMillis = 1_000L
 private const val VoiceMaxUtteranceMillis = 18_000L
 
 private val voiceHttpClient: OkHttpClient by lazy {
@@ -820,7 +821,11 @@ internal suspend fun awaitWakePhrase(
     }
 }
 
-internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float = 1.0f): File? = withContext(Dispatchers.IO) {
+internal suspend fun captureVoiceUtterance(
+    context: Context,
+    sensitivity: Float = 1.0f,
+    onSpeechStarted: (() -> Unit)? = null
+): File? = withContext(Dispatchers.IO) {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
         throw SecurityException("Permesso microfono non disponibile.")
     }
@@ -833,7 +838,13 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
     val bluetoothInput = bluetoothCaptureInput(context)
     if (bluetoothInput != null) {
         try {
-            return@withContext recordVoiceUtterance(context, minimumBuffer, bluetoothInput, sensitivity)
+            return@withContext recordVoiceUtterance(
+                context,
+                minimumBuffer,
+                bluetoothInput,
+                sensitivity,
+                onSpeechStarted = onSpeechStarted,
+            )
         } catch (silent: IllegalStateException) {
             if (silent.message != "Il microfono non sta inviando audio." &&
                 silent.message != "Microfono non disponibile."
@@ -846,7 +857,13 @@ internal suspend fun captureVoiceUtterance(context: Context, sensitivity: Float 
             // morto.
         }
     }
-    return@withContext recordVoiceUtterance(context, minimumBuffer, null, sensitivity)
+    return@withContext recordVoiceUtterance(
+        context,
+        minimumBuffer,
+        null,
+        sensitivity,
+        onSpeechStarted = onSpeechStarted,
+    )
 }
 
 /** Input del Bluetooth attualmente dispositivo di comunicazione (occhiali,
@@ -874,7 +891,8 @@ private suspend fun recordVoiceUtterance(
     context: Context,
     minimumBuffer: Int,
     inputDevice: AudioDeviceInfo?,
-    sensitivity: Float
+    sensitivity: Float,
+    onSpeechStarted: (() -> Unit)? = null,
 ): File? {
     val recorder = AudioRecord.Builder()
         .setAudioSource(
@@ -938,6 +956,7 @@ private suspend fun recordVoiceUtterance(
                     lastVoiceAt = now
                     preRoll.forEach { pcm.write(it) }
                     preRoll.clear()
+                    onSpeechStarted?.invoke()
                 }
                 if (observedFrames >= 250 && maxObservedRms < 1.5) {
                     error("Il microfono non sta inviando audio.")
@@ -968,7 +987,8 @@ private suspend fun recordVoiceUtterance(
 internal suspend fun captureVoiceUtteranceFromPcm(
     context: Context,
     sensitivity: Float = 1.0f,
-    frames: kotlinx.coroutines.channels.ReceiveChannel<ByteArray>
+    frames: kotlinx.coroutines.channels.ReceiveChannel<ByteArray>,
+    onSpeechStarted: (() -> Unit)? = null
 ): File? = withContext(Dispatchers.IO) {
     // Il canale resta aperto tra i turni: scarta il PCM accumulato durante
     // TTS e risposta precedente, altrimenti la nuova VAD parte da audio vecchio.
@@ -1016,6 +1036,7 @@ internal suspend fun captureVoiceUtteranceFromPcm(
                 lastVoiceAt = now
                 preRoll.forEach { pcm.write(it) }
                 preRoll.clear()
+                onSpeechStarted?.invoke()
             }
             if (observedFrames >= 250 && maxObservedRms < 1.5) {
                 error("Gli occhiali non stanno inviando audio.")

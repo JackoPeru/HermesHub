@@ -2,6 +2,13 @@
 
 Le modifiche rilevanti di Hermes Hub sono documentate qui. Le release GitHub restano la fonte per asset e note complete.
 
+## 0.6.374 - 2026-12-22
+
+- Release integrale: versioni allineate a `0.6.374` per Windows, AdminBridge e Android (`versionCode 374`).
+- Gateway: bridge parity HermesChat con workspace, capability, plugin, MCP, provider, env e route legacy; patcher e updater più robusti.
+- Android: integrate le modifiche locali su notifiche, browser media, barge-in Jarvis e conversazione, con callback VAD verificati in build.
+- Verifiche: test gateway e Android, build release, Quality e asset firmati con SHA-256.
+
 ## 0.6.371 - 2026-12-20
 
 - Release correttiva: versioni allineate a `0.6.371` per Windows, AdminBridge e Android (`versionCode 371`).

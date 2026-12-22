@@ -93,6 +93,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -759,9 +760,17 @@ internal fun CronDetail(label: String, value: String) {
 }
 
 @Composable
-internal fun NotificationsScreen(context: Context, settings: AppSettings, onOpenChatPrompt: (String) -> Unit) {
+internal fun NotificationsScreen(
+    context: Context,
+    settings: AppSettings,
+    onOpenChatPrompt: (String) -> Unit,
+    focusNotificationId: String = "",
+    onFocusConsumed: () -> Unit = {}
+) {
     val scope = rememberCoroutineScope()
     var items by remember { mutableStateOf<List<HubNotification>>(emptyList()) }
+    var detailItem by remember { mutableStateOf<HubNotification?>(null) }
+    var loaded by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Carico notifiche Hermes...") }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var categoryFilter by rememberSaveable { mutableStateOf("Tutte") }
@@ -779,6 +788,22 @@ internal fun NotificationsScreen(context: Context, settings: AppSettings, onOpen
         val result = loadHubNotifications(settings, secret, unreadOnly = false)
         items = result.first
         status = result.second
+        loaded = true
+    }
+
+    LaunchedEffect(items, loaded, focusNotificationId) {
+        if (!loaded) return@LaunchedEffect
+        if (focusNotificationId.isBlank()) return@LaunchedEffect
+        val target = items.firstOrNull { it.id == focusNotificationId }
+        if (target != null) {
+            detailItem = target
+            if (target.readAt <= 0L) {
+                val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
+                status = markHubNotificationRead(settings, target.id, secret)
+                refreshNonce++
+            }
+        }
+        onFocusConsumed()
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -861,6 +886,16 @@ internal fun NotificationsScreen(context: Context, settings: AppSettings, onOpen
         items(visibleItems, key = { it.id }) { item ->
             NotificationCard(
                 item = item,
+                onOpen = {
+                    detailItem = item
+                    if (item.readAt <= 0L) {
+                        scope.launch {
+                            val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
+                            status = markHubNotificationRead(settings, item.id, secret)
+                            refreshNonce++
+                        }
+                    }
+                },
                 onRead = {
                     scope.launch {
                         val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
@@ -886,10 +921,121 @@ internal fun NotificationsScreen(context: Context, settings: AppSettings, onOpen
         }
     }
     }
+    detailItem?.let { item ->
+        NotificationDetailDialog(
+            item = item,
+            settings = settings,
+            onClose = { detailItem = null },
+            onOpenChat = {
+                scope.launch {
+                    val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
+                    markHubNotificationRead(settings, item.id, secret)
+                }
+                detailItem = null
+                onOpenChatPrompt(notificationChatPrompt(item))
+            },
+            onOpenReference = {
+                when {
+                    item.fileUrl.isNotBlank() -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, item.fileUrl.toUri())) }
+                    item.projectId.isNotBlank() -> { detailItem = null; onOpenChatPrompt("Apri e riepiloga il progetto ${item.projectId} collegato alla notifica.") }
+                    item.automationId.isNotBlank() -> { detailItem = null; onOpenChatPrompt("Controlla l'automazione ${item.automationId} collegata alla notifica.") }
+                    item.runId.isNotBlank() -> { detailItem = null; onOpenChatPrompt("Controlla la run ${item.runId} collegata alla notifica.") }
+                }
+            },
+            onArchive = {
+                scope.launch {
+                    val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
+                    status = patchHubNotification(settings, item.id, JSONObject().put("archived", !item.archived), secret)
+                    detailItem = null
+                    refreshNonce++
+                }
+            }
+        )
+    }
 }
 
 @Composable
-internal fun NotificationCard(item: HubNotification, onRead: () -> Unit, onOpenChat: () -> Unit, onSnooze: () -> Unit, onArchive: () -> Unit, onReference: () -> Unit) {
+private fun NotificationDetailDialog(
+    item: HubNotification,
+    settings: AppSettings,
+    onClose: () -> Unit,
+    onOpenChat: () -> Unit,
+    onOpenReference: () -> Unit,
+    onArchive: () -> Unit
+) {
+    val context = LocalContext.current
+    var runText by remember(item.id) { mutableStateOf("") }
+    var runStatus by remember(item.id) { mutableStateOf("") }
+    var runLoading by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(item.id, item.runId) {
+        if (item.runId.isBlank()) return@LaunchedEffect
+        runLoading = true
+        val secret = withContext(Dispatchers.IO) { loadGatewaySecret(context) }
+        val (code, info) = withContext(Dispatchers.IO) {
+            runCatching { HermesRunClient(settings, secret, null, false).status(item.runId) }
+                .getOrElse { 0 to null }
+        }
+        runText = info?.output?.takeIf { it.isNotBlank() } ?: info?.error.orEmpty()
+        runStatus = info?.status?.wire ?: "HTTP $code"
+        runLoading = false
+    }
+    Dialog(onDismissRequest = onClose) {
+        Surface(
+            color = AppColors.Surface,
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.fillMaxWidth().widthIn(max = 560.dp)
+        ) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AutomationRowTile(Icons.Rounded.Notifications)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(item.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = AppleType.RowTitle)
+                        Text("${item.category} · ${item.priority} · ${formatDateTime(item.createdAt)}", color = AppColors.Faint, fontSize = AppleType.Footnote)
+                    }
+                }
+                Text("MESSAGGIO", color = AppColors.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                SelectionContainer {
+                    Text(item.message.ifBlank { "Nessun messaggio." }, color = Color.White, fontSize = AppleType.RowTitleSmall)
+                }
+                Text(
+                    "Da ${item.source} · ${item.kind} · ${if (item.readAt > 0L) "letta" else "non letta"}",
+                    color = AppColors.Faint,
+                    fontSize = AppleType.Footnote
+                )
+                if (runLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = AppColors.Accent)
+                } else if (runText.isNotBlank()) {
+                    AutomationSectionLabel("Risultato run" + if (runStatus.isNotBlank()) " · $runStatus" else "")
+                    SelectionContainer { Text(runText, color = Color.White, fontSize = AppleType.RowTitleSmall) }
+                } else if (item.runId.isNotBlank()) {
+                    Text("Run ${item.runId}: nessun output disponibile (${runStatus.ifBlank { "sconosciuto" }}).", color = AppColors.Muted, fontSize = AppleType.Footnote)
+                }
+                if (item.fileUrl.isNotBlank()) {
+                    AutomationSectionLabel("Artifact")
+                    SelectionContainer { Text(item.fileUrl, color = AppColors.Muted, fontSize = AppleType.Footnote) }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onOpenChat, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Apri chat") }
+                    if (item.fileUrl.isNotBlank() || item.projectId.isNotBlank() || item.automationId.isNotBlank() || item.runId.isNotBlank()) {
+                        TextButton(onClick = onOpenReference, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) {
+                            Text(if (item.fileUrl.isNotBlank()) "Apri artifact" else "Riferimento")
+                        }
+                    }
+                    TextButton(onClick = onArchive, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) {
+                        Text(if (item.archived) "Ripristina" else "Archivia")
+                    }
+                    TextButton(onClick = onClose, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Chiudi") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun NotificationCard(item: HubNotification, onOpen: () -> Unit, onRead: () -> Unit, onOpenChat: () -> Unit, onSnooze: () -> Unit, onArchive: () -> Unit, onReference: () -> Unit) {
     val unread = item.readAt <= 0L
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -903,6 +1049,7 @@ internal fun NotificationCard(item: HubNotification, onRead: () -> Unit, onOpenC
         Text("${item.category} · ${item.priority} · ${item.source} · ${formatDateTime(item.createdAt)}", color = AppColors.Faint, fontSize = AppleType.Footnote)
         Text(item.message, color = Color.White, fontSize = AppleType.RowTitleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = onOpen, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Dettagli") }
             TextButton(onClick = onOpenChat, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Apri chat") }
             TextButton(onClick = onRead, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Letta") }
             TextButton(onClick = onSnooze, colors = ButtonDefaults.textButtonColors(contentColor = AppColors.Accent)) { Text("Tra 1 ora") }

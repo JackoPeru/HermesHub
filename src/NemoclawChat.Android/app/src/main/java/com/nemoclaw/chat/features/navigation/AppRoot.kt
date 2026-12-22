@@ -492,6 +492,7 @@ internal fun ChatApp() {
     var voiceAutoStartToken by rememberSaveable { mutableLongStateOf(0L) }
     var pendingPrompt by rememberSaveable { mutableStateOf("") }
     var pendingConversationId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingNotificationId by rememberSaveable { mutableStateOf("") }
     // Parcelable: sopravvive anche al process death (prima solo ViewModel).
     var pendingBot by rememberSaveable { mutableStateOf<BotChatContext?>(null) }
     // Azione sidebar (long-press) da consumare nella sezione Bot.
@@ -654,6 +655,7 @@ internal fun ChatApp() {
         if (incoming.version == 0L) return@LaunchedEffect
         pendingBot = null
         pendingConversationId = incoming.conversationId.ifBlank { null }
+        pendingNotificationId = incoming.notificationId
         pendingPrompt = incoming.prompt
         // Deeplink con conversazione: la chat porta la sua identita.
         val incomingId = incoming.conversationId.trim().takeIf { it.isNotBlank() }
@@ -1076,11 +1078,17 @@ internal fun ChatApp() {
                 }
                 ) }
                 composable(Tab.Cron.navRoute) { CronScreen(context, settings) }
-                composable(Tab.Notifications.navRoute) { NotificationsScreen(context, settings) { prompt ->
+                composable(Tab.Notifications.navRoute) { NotificationsScreen(
+                context = context,
+                settings = settings,
+                onOpenChatPrompt = { prompt ->
                 pendingBot = null
                 pendingPrompt = prompt
                 setSelectedTab(Tab.Server)
-                } }
+                },
+                focusNotificationId = pendingNotificationId,
+                onFocusConsumed = { pendingNotificationId = "" }
+                ) }
                 composable(Tab.Continuity.navRoute) { ContinuityScreen(context, settings) { id -> openChatConversation(id) } }
                 composable(Tab.Audit.navRoute) { AuditScreen(context, settings) }
                 composable(Tab.Server.navRoute) { ServerScreen(context = context, settings = settings, onOpenTab = { setSelectedTab(it) }, onSettingsChanged = { updated -> settings = updated; chatScope.launch(Dispatchers.IO) { saveSettings(context, updated) } }, onPlayVideo = { item -> pendingVideoItem = item; setSelectedTab(Tab.Video) }) }

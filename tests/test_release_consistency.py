@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.6.371"
-EXPECTED_ANDROID_VERSION_CODE = 371
+EXPECTED_VERSION = "0.6.374"
+EXPECTED_ANDROID_VERSION_CODE = 374
 
 
 def read(relative_path: str) -> str:
@@ -677,7 +677,8 @@ class ReleaseConsistencyTests(unittest.TestCase):
         # stesso tentativo, non restare bloccata su un input morto.
         mic = read("src/NemoclawChat.Android/app/src/main/java/com/nemoclaw/chat/VoiceModeScreen.kt")
         self.assertIn("private fun bluetoothCaptureInput(", mic)
-        self.assertIn("recordVoiceUtterance(context, minimumBuffer, null, sensitivity)", mic)
+        self.assertIn("onSpeechStarted = onSpeechStarted", mic)
+        self.assertEqual(2, mic.count("onSpeechStarted?.invoke()"))
 
     def test_android_version_code_never_decreases_in_git_history(self) -> None:
         # Play-Store monotonicita: nessun versionCode mai committato puo

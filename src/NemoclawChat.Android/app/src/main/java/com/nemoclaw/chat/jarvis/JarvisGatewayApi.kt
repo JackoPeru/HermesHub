@@ -98,8 +98,13 @@ internal class JarvisGatewayApi(
         return JSONObject(execute(request)).optString("frame_id")
     }
 
-    suspend fun sendTurn(sessionId: String, transcript: String): JarvisTurnResult {
+    suspend fun sendTurn(
+        sessionId: String,
+        transcript: String,
+        barge: Boolean = false
+    ): JarvisTurnResult {
         val body = JSONObject().put("transcript", transcript.take(4_000))
+        if (barge) body.put("barge", true)
         val parsed = JSONObject(execute(jsonRequest("${sessionUrl(sessionId)}/turns", body).post()))
         val metrics = parsed.optJSONObject("metrics")
         return JarvisTurnResult(
@@ -107,7 +112,8 @@ internal class JarvisGatewayApi(
             route = parsed.optString("route").ifBlank { "unknown" },
             totalLatencyMs = metrics?.optDouble("total_ms")
                 ?.takeIf { it.isFinite() && it >= 0.0 }
-                ?.toLong()
+                ?.toLong(),
+            ignored = parsed.optBoolean("ignored", false)
         )
     }
 
