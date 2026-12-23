@@ -11643,6 +11643,10 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
 
 def _patch_run_phase_runs_v1(text: str) -> tuple[str, list[str]]:
     """Emit prefill on the /v1/runs stream before the agent starts."""
+    malformed = 'loop.call_soon(run.put_event, _run_event(run_id, "run.phase", {'
+    if malformed in text:
+        fixed = 'loop.call_soon(run.put_event, _run_event(run_id, "run.phase", **{'
+        return text.replace(malformed, fixed, 1), ["/v1/runs run.phase event signature fix"]
     if 'HERMES_HUB_RUN_PHASE_V1' in text or '"run.phase"' in text:
         return text, []
     anchor = '        if run_id in self._stopping_run_ids:\n            _finish("cancelled")\n            return\n'
@@ -11655,7 +11659,7 @@ def _patch_run_phase_runs_v1(text: str) -> tuple[str, list[str]]:
                 + len(str(run.user_message or ""))) // 4
         except Exception:
             _approx_tokens = 0
-        loop.call_soon(run.put_event, _run_event(run_id, "run.phase", {
+        loop.call_soon(run.put_event, _run_event(run_id, "run.phase", **{
             "phase": "prefill", "prompt_tokens_approx": max(_approx_tokens, 0)}))
 '''
     return text.replace(anchor, anchor + phase_event, 1), ["/v1/runs run.phase prefill event"]

@@ -195,6 +195,34 @@ class EngineTelemetryPatchTests(unittest.TestCase):
         self.assertEqual(second_changes, [])
         compile(patched, "<runs-fixture>", "exec")
 
+        class Run:
+            conversation_history = []
+            user_message = "ciao"
+
+            def put_event(self, event):
+                self.event = event
+
+        class Loop:
+            def call_soon(self, callback, *args):
+                callback(*args)
+
+        run = Run()
+        namespace = {
+            "run": run,
+            "run_id": "r",
+            "loop": Loop(),
+            "_run_event": lambda run_id, name, **fields: {"event": name, **fields},
+        }
+        block = patched.split("        # HERMES_HUB_RUN_PHASE_V1\n", 1)[1]
+        exec(textwrap.dedent(block), namespace)
+        self.assertEqual(run.event["event"], "run.phase")
+        self.assertEqual(run.event["phase"], "prefill")
+
+        legacy = patched.replace('run.phase", **{', 'run.phase", {')
+        fixed, migration_changes = legacy_patcher._patch_run_phase_runs_v1(legacy)
+        self.assertIn('run.phase", **{', fixed)
+        self.assertIn("/v1/runs run.phase event signature fix", migration_changes)
+
 
 if __name__ == "__main__":
     unittest.main()
