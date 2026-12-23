@@ -179,6 +179,22 @@ class EngineTelemetryPatchTests(unittest.TestCase):
         self.assertEqual(_Session.requests[-1][0], "http://127.0.0.1:9643/jobs?limit=12")
         self.assertEqual(_Session.requests[-1][1]["headers"]["Authorization"], "Bearer secret")
 
+    def test_runs_module_phase_is_idempotent(self):
+        source = '''class Adapter:
+    async def _execute_run(self, run):
+        if run_id in self._stopping_run_ids:
+            _finish("cancelled")
+            return
+'''
+        patched, changes = legacy_patcher._patch_run_phase_runs_v1(source)
+        self.assertIn('loop.call_soon(run.put_event, _run_event(run_id, "run.phase"', patched)
+        self.assertIn('run.conversation_history', patched)
+        self.assertIn("/v1/runs run.phase prefill event", changes)
+        again, second_changes = legacy_patcher._patch_run_phase_runs_v1(patched)
+        self.assertEqual(again, patched)
+        self.assertEqual(second_changes, [])
+        compile(patched, "<runs-fixture>", "exec")
+
 
 if __name__ == "__main__":
     unittest.main()

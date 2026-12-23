@@ -114,6 +114,8 @@ def build_patch_plan(target: Path, helper_target: Path | None = None) -> Gateway
             "run lifecycle module not found; persistent resume patch skipped",)
     else:
         runs_resume_patched, resume_changes = legacy_patcher._patch_runs_resume(runs_original)
+        runs_resume_patched, run_phase_changes = legacy_patcher._patch_run_phase_runs_v1(runs_resume_patched)
+        resume_changes.extend(run_phase_changes)
         runs_resume_changed = runs_resume_patched != runs_original
         runs_resume_changes = tuple(resume_changes)
     session_media_target = legacy_patcher._find_session_api_media_target(target)

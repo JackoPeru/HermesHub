@@ -11641,6 +11641,26 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     return text, openai_routes_text, changes
 
 
+def _patch_run_phase_runs_v1(text: str) -> tuple[str, list[str]]:
+    """Emit prefill on the /v1/runs stream before the agent starts."""
+    if 'HERMES_HUB_RUN_PHASE_V1' in text or '"run.phase"' in text:
+        return text, []
+    anchor = '        if run_id in self._stopping_run_ids:\n            _finish("cancelled")\n            return\n'
+    if text.count(anchor) != 1:
+        raise PatchError("Patch anchor not found or ambiguous: /v1/runs run.phase event")
+    phase_event = r'''        # HERMES_HUB_RUN_PHASE_V1
+        try:
+            _approx_tokens = (sum(
+                len(str(m.get("content") or "")) for m in run.conversation_history if isinstance(m, dict))
+                + len(str(run.user_message or ""))) // 4
+        except Exception:
+            _approx_tokens = 0
+        loop.call_soon(run.put_event, _run_event(run_id, "run.phase", {
+            "phase": "prefill", "prompt_tokens_approx": max(_approx_tokens, 0)}))
+'''
+    return text.replace(anchor, anchor + phase_event, 1), ["/v1/runs run.phase prefill event"]
+
+
 def _patch_engine_telemetry_v1(text: str) -> tuple[str, list[str]]:
     """Expose the inference engine's measured telemetry and declare prefill on the wire."""
     changes: list[str] = []
