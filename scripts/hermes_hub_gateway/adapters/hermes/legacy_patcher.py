@@ -5634,6 +5634,8 @@ def _patch_dynamic_http_routes(text: str) -> tuple[str, bool]:
             ("PATCH", "/v1/hub/notifications/{notification_id}", self._handle_patch_hub_notification),
             ("POST", "/v1/audio/transcriptions", self._handle_audio_transcriptions),
             ("POST", "/v1/audio/speech", self._handle_audio_speech),
+            ("GET", "/v1/engine/metrics", self._handle_engine_metrics),
+            ("GET", "/v1/engine/gen-jobs", self._handle_engine_gen_jobs),
         ])
         # HERMES_HUB_DYNAMIC_ROUTES_END'''
     return _upsert_versioned_block(
@@ -11633,8 +11635,164 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(session_home_changes)
     text, parity_changes = _patch_parity_routes_v1(text)
     changes.extend(parity_changes)
+    text, telemetry_changes = _patch_engine_telemetry_v1(text)
+    changes.extend(telemetry_changes)
 
     return text, openai_routes_text, changes
+
+
+def _patch_engine_telemetry_v1(text: str) -> tuple[str, list[str]]:
+    """Expose the inference engine's measured telemetry and declare prefill on the wire."""
+    changes: list[str] = []
+    models_anchor = '    async def _handle_models(self, request: "web.Request") -> "web.Response":'
+    if models_anchor not in text:
+        models_anchor = "    async def _handle_models(self, request: web.Request) -> web.Response:"
+    if models_anchor not in text:
+        raise PatchError("Patch anchor not found: engine telemetry handlers")
+
+    metrics_handler = r'''    # HERMES_HUB_ENGINE_TELEMETRY_V1
+    async def _handle_engine_metrics(self, request: "web.Request") -> "web.Response":
+        """Pass through the active inference provider's measured /metrics payload."""
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        try:
+            import os
+            from hermes_cli.config import load_config_readonly
+
+            cfg = load_config_readonly() or {}
+            base = (os.environ.get("HERMES_INFERENCE_BASE_URL") or "").strip()
+            if not base:
+                base = str(((cfg.get("model") or {}).get("base_url")) or "").strip()
+            base = base.rstrip("/")
+        except Exception:
+            base = ""
+        if not base:
+            return _error_response(
+                "No model base_url configured", 502,
+                err_type="server_error", code="engine_metrics_unavailable",
+            )
+        for suffix in ("/chat/completions", "/v1"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+        metrics_url = base.rstrip("/") + "/metrics"
+        try:
+            import aiohttp
+
+            timeout = aiohttp.ClientTimeout(total=2.5)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(metrics_url) as resp:
+                    if resp.status != 200:
+                        return _error_response(
+                            "provider /metrics returned %s" % resp.status, 502,
+                            err_type="server_error", code="engine_metrics_unavailable",
+                        )
+                    data = await resp.json(content_type=None)
+        except Exception:
+            return _error_response(
+                "provider /metrics unreachable", 502,
+                err_type="server_error", code="engine_metrics_unavailable",
+            )
+        return web.json_response(data)
+
+'''
+    gen_jobs_handler = r'''    async def _handle_engine_gen_jobs(self, request: "web.Request") -> "web.Response":
+        """Return only the media jobs currently queued or running on the GPU manager."""
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        try:
+            key = ""
+            for cred in ("/run/credentials/hermes-gpu-manager.service/app.key",
+                         "/run/credentials/hermes-gpu-manager.service/manager.key"):
+                try:
+                    key = Path(cred).read_text(encoding="utf-8").strip()
+                    if key:
+                        break
+                except OSError:
+                    continue
+            if not key:
+                key = (os.environ.get("HERMES_GPU_APP_KEY") or "").strip()
+            if not key:
+                return web.json_response({"jobs": [], "code": "gen_jobs_unavailable"})
+            port = (os.environ.get("HERMES_GPU_MANAGER_PORT") or "8643").strip()
+            import aiohttp
+
+            timeout = aiohttp.ClientTimeout(total=1.5)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"http://127.0.0.1:{port}/jobs?limit=12",
+                    headers={"Authorization": f"Bearer {key}"},
+                ) as resp:
+                    if resp.status != 200:
+                        return web.json_response({"jobs": [], "code": "gen_jobs_unavailable"})
+                    rows = (await resp.json(content_type=None)).get("jobs") or []
+            jobs = [{
+                "job_id": str(r.get("job_id") or ""),
+                "kind": str(r.get("kind") or ""),
+                "status": str(r.get("status") or ""),
+                "progress": r.get("progress"),
+                "preset": str(r.get("preset") or ""),
+            } for r in rows if str(r.get("status") or "") in ("queued", "running")]
+            return web.json_response({"jobs": jobs})
+        except Exception:
+            return web.json_response({"jobs": [], "code": "gen_jobs_unavailable"})
+
+'''
+    if "async def _handle_engine_metrics" not in text:
+        text = text.replace(models_anchor, metrics_handler + models_anchor, 1)
+        changes.append("engine metrics handler")
+    if "async def _handle_engine_gen_jobs" not in text:
+        text = text.replace(models_anchor, gen_jobs_handler + models_anchor, 1)
+        changes.append("engine gen-jobs handler")
+
+    if "def _http_route_table(self)" not in text:
+        legacy_begin = "            # HERMES_HUB_ENGINE_ROUTES_BEGIN"
+        legacy_end = "            # HERMES_HUB_ENGINE_ROUTES_END"
+        legacy_routes = r'''            # HERMES_HUB_ENGINE_ROUTES_BEGIN
+            self._app.router.add_get("/v1/engine/metrics", self._handle_engine_metrics)
+            self._app.router.add_get("/v1/engine/gen-jobs", self._handle_engine_gen_jobs)
+            # HERMES_HUB_ENGINE_ROUTES_END'''
+        text, changed = _upsert_versioned_block(
+            text,
+            begin=legacy_begin,
+            end=legacy_end,
+            block=legacy_routes,
+            anchor='            self._app.router.add_get("/v1/capabilities", self._handle_capabilities)\n',
+            label="engine telemetry legacy routes",
+        )
+        if changed:
+            changes.append("engine telemetry legacy routes")
+
+    history_pattern = re.compile(
+        r"(?m)^(?P<indent>[ ]+)history = (?:await )?self\._conversation_history_for_session\(session_id\)\n"
+    )
+    if 'events.enqueue("run.phase"' not in text and "async def _run_and_signal" in text:
+        candidates: list[tuple[int, int, str]] = []
+        for signal in re.finditer(r"async def _run_and_signal", text):
+            block = text[signal.start():signal.start() + 16000]
+            match = history_pattern.search(block)
+            if match and "stream_delta_callback=_delta" in block[match.end():match.end() + 4000]:
+                candidates.append((signal.start() + match.start(), signal.start() + match.end(), match.group("indent")))
+        if len(candidates) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: run.phase prefill event")
+        phase_event = r'''                # HERMES_HUB_RUN_PHASE_V1
+                try:
+                    _approx_tokens = (sum(
+                        len(str(m.get("content") or "")) for m in history if isinstance(m, dict))
+                        + len(str(user_message or ""))) // 4
+                except Exception:
+                    _approx_tokens = 0
+                events.enqueue("run.phase", {
+                    "phase": "prefill", "prompt_tokens_approx": max(_approx_tokens, 0)})
+'''
+        import textwrap
+
+        _, insert_at, indent = candidates[0]
+        phase_event = textwrap.indent(textwrap.dedent(phase_event), indent)
+        text = text[:insert_at] + phase_event + text[insert_at:]
+        changes.append("run.phase prefill event")
+    return text, changes
 
 
 def _patch_session_media_delivery_v1(text: str) -> tuple[str, list[str]]:
