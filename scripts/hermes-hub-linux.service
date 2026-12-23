@@ -21,6 +21,7 @@ Environment=HERMES_WAIT_ON_START=false
 Environment=HERMES_VIDEO_LIBRARY_PATH=%h/video
 Environment=HERMES_NEWS_LIBRARY_PATH=%h/news
 Environment=HERMES_MEDIA_ROOTS=%h/.hermes/hub_uploads:%h/.hermes/cache:%h/.hermes/media:%h/video:%h/news:%h
+Environment=HERMES_HUB_FILE_ROOTS=%h
 Environment=HERMES_HUB_STATE_PATH=%h/.hermes/hub_state.json
 Environment=HERMES_HUB_MEMORY_PATH=%h/.hermes/hub_memory.json
 ExecStartPre=%h/.local/bin/hermes-wait-tailscale.sh
