@@ -97,8 +97,13 @@ class RunFanoutPatchTest(unittest.TestCase):
         self.assertEqual(again, patched)
 
     def test_missing_anchor_raises(self):
+        broken = FIXTURE.replace("def _room_grant_delegate(name: str):\n", "")
         with self.assertRaises(legacy_patcher.PatchError):
-            legacy_patcher._patch_run_fanout_v1("class X:\n    pass\n")
+            legacy_patcher._patch_run_fanout_v1(broken)
+
+    def test_old_upstream_without_stream_queue_is_untouched(self):
+        old = "class APIServerAdapter:\n    async def _handle_models(self, request):\n        return None\n"
+        self.assertEqual(legacy_patcher._patch_run_fanout_v1(old), (old, []))
 
     def test_fan_publishes_frames_and_finishes(self):
         patched, _ = legacy_patcher._patch_run_fanout_v1(FIXTURE)

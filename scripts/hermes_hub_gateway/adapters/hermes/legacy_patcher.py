@@ -6521,6 +6521,9 @@ def _patch_run_fanout_v1(text: str) -> tuple[str, list[str]]:
     da un secondo device (HermesChat): fan-out verso GET /v1/runs/{id}/events (replay) e
     active_run nel dettaglio sessione, cosi' l'app aperta trova il run vivo, lo segue e
     accoda i nuovi messaggi. Ogni pezzo ha il suo probe: idempotente, fail-closed."""
+    if "class _SessionEventQueue" not in text:
+        # Upstream senza stream coda (fixture storiche / API server pre-run): nil.
+        return text, []
     changes: list[str] = []
 
     init_old = '''    def __init__(self, session_id: str, run_id: str):
