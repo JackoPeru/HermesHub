@@ -6516,6 +6516,179 @@ def _hermes_hub_conversation_event_payload(reason, result=None):
     return text, changes
 
 
+def _patch_run_fanout_v1(text: str) -> tuple[str, list[str]]:
+    """HERMES_HUB_RUN_FANOUT_V1: la run di /api/sessions/{id}/chat/stream diventa osservabile
+    da un secondo device (HermesChat): fan-out verso GET /v1/runs/{id}/events (replay) e
+    active_run nel dettaglio sessione, cosi' l'app aperta trova il run vivo, lo segue e
+    accoda i nuovi messaggi. Ogni pezzo ha il suo probe: idempotente, fail-closed."""
+    changes: list[str] = []
+
+    init_old = '''    def __init__(self, session_id: str, run_id: str):
+        self.loop = asyncio.get_running_loop()
+        self.queue: asyncio.Queue[Optional[tuple[str, dict[str, Any]]]] = asyncio.Queue()
+        self.session_id = session_id
+        self.run_id = run_id
+        self.seq = 0
+'''
+    init_new = '''    def __init__(self, session_id: str, run_id: str, fan=None):
+        self.loop = asyncio.get_running_loop()
+        self.queue: asyncio.Queue[Optional[tuple[str, dict[str, Any]]]] = asyncio.Queue()
+        self.session_id = session_id
+        self.run_id = run_id
+        # Fan-out opzionale verso _RunStream: ogni frame stampato qui viene rispecchiato
+        # su GET /v1/runs/{run_id}/events, cosi' un secondo device (HermesChat) aggancia
+        # la stessa run viva con replay. HERMES_HUB_RUN_FANOUT_V1.
+        self.fan = fan
+        self.seq = 0
+'''
+    if "        self.fan = fan\n        self.seq = 0\n" not in text:
+        if text.count(init_old) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: _SessionEventQueue fan init")
+        text = text.replace(init_old, init_new, 1)
+        changes.append("_SessionEventQueue fan-out init")
+
+    payload_old = '''        payload.setdefault("ts", time.time())
+        return name, payload
+
+    def enqueue(self, name: str, payload: dict[str, Any]) -> None:
+'''
+    payload_new = '''        payload.setdefault("ts", time.time())
+        if self.fan is not None:
+            self._fan_publish(name, payload)
+        return name, payload
+
+    def _fan_publish(self, name: str, payload: dict[str, Any]) -> None:
+        """Mirror one frame onto the run's fan-out transport, on the owning loop, like queue
+        puts. A transport failure must never break the run or the primary stream."""
+        fan = self.fan
+        if fan is None:
+            return
+        frame = {**payload, "event": name}
+        try:
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is self.loop:
+                fan.put_nowait(frame)
+            else:
+                self.loop.call_soon_threadsafe(lambda: fan.put_nowait(frame))
+        except Exception:
+            pass
+
+    def fan_finish(self) -> None:
+        """Mark the fan-out transport terminal (late watchers then see a closed stream)."""
+        fan = self.fan
+        if fan is None:
+            return
+        try:
+            self.loop.call_soon_threadsafe(lambda: fan.put_nowait(None))
+        except Exception:
+            pass
+
+    def enqueue(self, name: str, payload: dict[str, Any]) -> None:
+'''
+    if "    def _fan_publish(self, name: str, payload: dict[str, Any]) -> None:\n" not in text:
+        if text.count(payload_old) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: _SessionEventQueue fan payload")
+        text = text.replace(payload_old, payload_new, 1)
+        changes.append("_SessionEventQueue fan payload/finish")
+
+    helper_anchor = "def _room_grant_delegate(name: str):\n"
+    helper = '''def _register_chat_stream_fanout(adapter, run_id: str):
+    """HERMES_HUB_RUN_FANOUT_V1: give a /api/sessions/{id}/chat/stream run the same fan-out
+    transport as a /v1/runs run, so a second device (phone opening a chat started on the
+    headset) can attach to the live stream of the SAME run with replay via
+    GET /v1/runs/{run_id}/events. Registration also makes the run discoverable by the
+    session detail (active_run) and keeps the stop/steer liveness check honest. The
+    TTL sweeper (_sweep_orphaned_runs_once) retires the transport; streams with live
+    subscribers are never swept. Returns None on failure: the primary stream must never
+    depend on the fan-out."""
+    try:
+        fan = _api_runs._RunStream()
+        adapter._run_streams[run_id] = fan
+        adapter._run_streams_created[run_id] = time.time()
+        return fan
+    except Exception:
+        logger.debug("[api_server] run fan-out registration failed", exc_info=True)
+        return None
+
+
+'''
+    if "def _register_chat_stream_fanout(adapter, run_id: str):\n" not in text:
+        if text.count(helper_anchor) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: run fan-out helper")
+        text = text.replace(helper_anchor, helper + helper_anchor, 1)
+        changes.append("run fan-out helper")
+
+    get_session_old = '''    @_require_auth
+    async def _handle_get_session(self, request: web.Request) -> web.Response:
+        """GET /api/sessions/{session_id}."""
+        session, err = await self._get_existing_session_or_404(request.match_info["session_id"])
+        if err:
+            return err
+        return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+'''
+    get_session_new = '''    def _session_active_run(self, session_id: str):
+        """The run on this session that is still alive (HERMES_HUB_RUN_FANOUT_V1). Lets a
+        second device open the chat, find the live run id, attach to its event stream and
+        control it (stop/steer) — the run id it did not start. None when nothing is live."""
+        terminal = {"completed", "failed", "cancelled", "interrupted", "stopped", "unknown", ""}
+        try:
+            for run_id, status in self._run_statuses.items():
+                if str(status.get("session_id") or "") != session_id:
+                    continue
+                state = str(status.get("status") or "")
+                if state in terminal:
+                    continue
+                return {"run_id": run_id, "status": state,
+                        "started_at": status.get("created_at") or status.get("updated_at")}
+        except Exception:
+            return None
+        return None
+
+    @_require_auth
+    async def _handle_get_session(self, request: web.Request) -> web.Response:
+        """GET /api/sessions/{session_id}."""
+        session, err = await self._get_existing_session_or_404(request.match_info["session_id"])
+        if err:
+            return err
+        payload = self._session_response(session)
+        active = self._session_active_run(request.match_info["session_id"])
+        if active is not None:
+            payload["active_run"] = active
+        return web.json_response({"object": "hermes.session", "session": payload})
+'''
+    if "    def _session_active_run(self, session_id: str):\n" not in text:
+        if text.count(get_session_old) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: session detail active_run")
+        text = text.replace(get_session_old, get_session_new, 1)
+        changes.append("session detail active_run")
+
+    stream_old = "        events = _SessionEventQueue(session_id, run_id)\n"
+    stream_new = ("        events = _SessionEventQueue(\n"
+                  "            session_id, run_id,\n"
+                  "            fan=_register_chat_stream_fanout(self, run_id))  # HERMES_HUB_RUN_FANOUT_V1\n")
+    if "fan=_register_chat_stream_fanout(self, run_id))" not in text:
+        if text.count(stream_old) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: chat stream fan registration")
+        text = text.replace(stream_old, stream_new, 1)
+        changes.append("chat stream fan registration")
+
+    fin_old = ("                await events.flush()\n"
+               "                await queue.put(_event_payload(\"done\", {}))\n"
+               "                await queue.put(None)\n")
+    fin_new = (fin_old +
+               "                events.fan_finish()  # watchers on /v1/runs/{id}/events see the stream close\n")
+    if "events.fan_finish()" not in text:
+        if text.count(fin_old) != 1:
+            raise PatchError("Patch anchor not found or ambiguous: chat stream fan finish")
+        text = text.replace(fin_old, fin_new, 1)
+        changes.append("chat stream fan finish")
+
+    return text, changes
+
+
 def _patch_source_texts(
     text: str,
     openai_routes_text: str | None = None,
@@ -11637,6 +11810,8 @@ def _hermes_hub_transcode_mp4(source: "Path") -> "Path":
     changes.extend(parity_changes)
     text, telemetry_changes = _patch_engine_telemetry_v1(text)
     changes.extend(telemetry_changes)
+    text, fanout_changes = _patch_run_fanout_v1(text)
+    changes.extend(fanout_changes)
 
     return text, openai_routes_text, changes
 
