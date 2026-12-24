@@ -878,6 +878,20 @@ class GatewayScriptTests(unittest.TestCase):
         self.assertIn("_hermes_hub_sse_sequence", (SCRIPTS / "hermes_hub_gateway" / "adapters" / "hermes" / "correlation_runtime.py").read_text(encoding="utf-8"))
         self.assertIn("AgentRuntime adapter composition", " ".join(changes))
 
+    def test_agent_runtime_forwards_stream_control_kwargs_and_upgrades(self):
+        source = CURRENT_UPSTREAM_GATEWAY_FIXTURE.read_text(encoding="utf-8")
+        patched, _ = self.patcher._patch_agent_runtime_and_correlation_v1(source)
+        marker = "            **kwargs,\n        }\n        request = AgentRunRequest("
+        self.assertIn(marker, patched)
+
+        # Already-patched gateways keep the one-shot wrapper and must be upgraded too.
+        legacy = patched.replace(marker, "        }\n        request = AgentRunRequest(", 1)
+        repaired, changes = self.patcher._patch_agent_runtime_and_correlation_v1(legacy)
+        self.assertIn(marker, repaired)
+        self.assertIn("AgentRuntime forwards run control kwargs", changes)
+        again, _ = self.patcher._patch_agent_runtime_and_correlation_v1(repaired)
+        self.assertEqual(repaired, again)
+
     def test_gateway_patch_reverts_06174_finite_transfer_defaults(self):
         patched, _ = self.patcher._patch_text(
             UPSTREAM_GATEWAY_FIXTURE.read_text(encoding="utf-8")

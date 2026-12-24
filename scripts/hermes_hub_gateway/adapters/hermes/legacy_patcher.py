@@ -14439,6 +14439,7 @@ def _patch_agent_runtime_and_correlation_v1(text: str) -> tuple[str, list[str]]:
             "agent_ref": agent_ref,
             "gateway_session_key": gateway_session_key,
             "route": route,
+            **kwargs,
         }
         request = AgentRunRequest(
             request_id=request_id or context.request_id,
@@ -14466,6 +14467,22 @@ def _patch_agent_runtime_and_correlation_v1(text: str) -> tuple[str, list[str]]:
             raise PatchError("Hermes Agent runtime wrapper anchor not found")
         text = text.replace(wrapper_anchor, wrapper + wrapper_anchor, 1)
         changes.append("AgentRuntime adapter composition over upstream agent loop")
+
+    # The wrapper is a one-shot block: already-patched gateways must also receive
+    # the streaming control kwargs (active_run_id, steer/approval callbacks).
+    legacy_controls_anchor = '''            "route": route,
+        }
+        request = AgentRunRequest('''
+    if _AGENT_RUNTIME_MARKER in text and legacy_controls_anchor in text:
+        text = text.replace(
+            legacy_controls_anchor,
+            '''            "route": route,
+            **kwargs,
+        }
+        request = AgentRunRequest(''',
+            1,
+        )
+        changes.append("AgentRuntime forwards run control kwargs")
 
     if _CORRELATION_RUNTIME_MARKER not in text:
         runtime = r'''# HERMES_HUB_CORRELATION_RUNTIME_V1
