@@ -67,7 +67,7 @@ class Adapter:
 def _load_queue_class(source: str):
     """Estrae ed esegue _SessionEventQueue dal fixture patchato (stub minimi)."""
     tree = ast.parse(source)
-    tree.body = [n for n in tree.body if isinstance(n, ast.Import)] + [
+    tree.body = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))] + [
         n for n in tree.body
         if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == "_SessionEventQueue"
     ]
