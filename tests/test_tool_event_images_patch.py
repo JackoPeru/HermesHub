@@ -54,6 +54,35 @@ class ToolEventImagesRule(unittest.TestCase):
         self.assertEqual(changes2, [])
         self.assertEqual(again, patched)
 
+    def test_new_upstream_payload_shape_gets_images_once(self):
+        # Upstream >= 2026-12-24 builds the payload dict first, adds tool_call_id
+        # and enqueues at the end: the old enqueue-literal anchor is gone.
+        new_clean = '''class APIServerAdapter:
+    def _hermes_hub_media_roots(self):
+        return []
+
+    async def _handle_session_chat_stream(self, request):
+        def _tool_progress(event_type, tool_name=None, preview=None, args=None, **kwargs):
+            elif event_type in {"tool.started", "tool.completed", "tool.failed"}:
+                event_name = "tool.failed" if event_type == "tool.completed" and kwargs.get("is_error") else event_type
+                payload = {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args}
+                if call_id := kwargs.get("tool_call_id"):
+                    payload["tool_call_id"] = call_id
+                events.enqueue(event_name, payload)
+'''
+        patched, changes = _patch_tool_event_images_v1(new_clean)
+        self.assertEqual(len(changes), 1)
+        self.assertIn('payload["images"] = images', patched)
+        self.assertIn("tool_event_images(args, _hermes_hub_media_roots)", patched)
+        # Injected right after the dict, before tool_call_id and the enqueue.
+        self.assertLess(
+            patched.index('payload["images"] = images'),
+            patched.index('if call_id := kwargs.get("tool_call_id"):'),
+        )
+        again, changes2 = _patch_tool_event_images_v1(patched)
+        self.assertEqual(changes2, [])
+        self.assertEqual(again, patched)
+
     def test_moved_anchor_leaves_frames_untouched(self):
         # Upstream re-indented the block: a presentation rule must degrade to
         # "no change at all", never half-patch the handler.

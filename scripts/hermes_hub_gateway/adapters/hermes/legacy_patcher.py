@@ -14012,15 +14012,7 @@ def _patch_tool_event_images_v1(text: str) -> tuple[str, list[str]]:
     """
     if "tool_event_images(args, _hermes_hub_media_roots)" in text:
         return text, []
-    anchor = (
-        '                events.enqueue(event_name, {"message_id": message_id, '
-        '"tool_name": tool_name, "preview": preview, "args": args})\n'
-    )
-    if anchor not in text:
-        return text, []
-    replacement = (
-        '                payload = {"message_id": message_id, "tool_name": tool_name, '
-        '"preview": preview, "args": args}\n'
+    inject = (
         '                # The picture the agent is putting in front of its eyes: when the tool\n'
         '                # args reference an image (vision_analyze, I2I tools, delegate images)\n'
         '                # the event carries fetchable media-proxy URLs, so a client can SHOW\n'
@@ -14032,10 +14024,26 @@ def _patch_tool_event_images_v1(text: str) -> tuple[str, list[str]]:
         '                    images = []\n'
         '                if images:\n'
         '                    payload["images"] = images\n'
-        '                events.enqueue(event_name, payload)\n'
     )
-    text = text.replace(anchor, replacement, 1)
-    return text, ["chat stream tool events carry the images their args point at"]
+    anchor = (
+        '                events.enqueue(event_name, {"message_id": message_id, '
+        '"tool_name": tool_name, "preview": preview, "args": args})\n'
+    )
+    payload_anchor = (
+        '                payload = {"message_id": message_id, "tool_name": tool_name, '
+        '"preview": preview, "args": args}\n'
+    )
+    if anchor in text:
+        replacement = payload_anchor + inject + '                events.enqueue(event_name, payload)\n'
+        text = text.replace(anchor, replacement, 1)
+        return text, ["chat stream tool events carry the images their args point at"]
+    # Upstream >= 2026-12-24 (v0.23.x): the payload dict is built first, then
+    # tool_call_id is added and the enqueue happens at the end. Inject right
+    # after the dict so the images ride in every later mutation.
+    if payload_anchor in text:
+        text = text.replace(payload_anchor, payload_anchor + inject, 1)
+        return text, ["chat stream tool events carry the images their args point at"]
+    return text, []
 
 
 # --------------------------------------------------------------------------
