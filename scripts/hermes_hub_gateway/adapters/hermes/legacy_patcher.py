@@ -12843,6 +12843,8 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         )
         followups: list = []
         internal_sid = ""
+        import time
+        t0 = time.time()
         try:
             import aiohttp as _aio
 
@@ -12854,7 +12856,7 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
             auth = request.headers.get("Authorization")
             if auth:
                 headers["Authorization"] = auth
-            timeout = _aio.ClientTimeout(total=20)
+            timeout = _aio.ClientTimeout(total=120)
             async with _aio.ClientSession(timeout=timeout) as session:
                 async with session.post(
                     url,
@@ -12895,13 +12897,34 @@ async def _hermes_hub_fanout_job_notify(job: Dict[str, Any]) -> Dict[str, int]:
         finally:
             # La chiamata interna a /v1/chat/completions crea una sessione API:
             # la nascondiamo, altrimenti compare in elenco come una chat vera.
-            if internal_sid and internal_sid != str(status_row.get("session_id") or ""):
-                try:
-                    store = self._store_beside(await self._ensure_store_async())
-                    if store is not None:
+            try:
+                store = self._store_beside(await self._ensure_store_async())
+                if store is not None:
+                    if internal_sid and internal_sid != str(status_row.get("session_id") or ""):
                         await store.aio.sessions.set_hidden(internal_sid, True)
-                except Exception:
-                    logger.debug("[hub] followups session hide failed", exc_info=True)
+                    if not internal_sid:
+                        from persistence.conversation.sessions import (
+                            SessionOrder,
+                            SessionQuery,
+                            SessionWindow,
+                        )
+                        entries = await store.aio.sessions.list_sessions(
+                            SessionQuery(
+                                order=SessionOrder.LAST_ACTIVE,
+                                include_hidden=True,
+                                search_text="You suggest follow-up",
+                            ),
+                            SessionWindow(limit=200),
+                        )
+                        for entry in entries:
+                            row = entry.session
+                            if (
+                                row.started_at >= t0 - 2
+                                and str(row.title or "").startswith("You suggest follow-up")
+                            ):
+                                await store.aio.sessions.set_hidden(row.session_id, True)
+            except Exception:
+                logger.debug("[hub] followups session hide failed", exc_info=True)
         if len(cache) > 32:
             cache.pop(next(iter(cache)))
         cache[run_id] = followups
