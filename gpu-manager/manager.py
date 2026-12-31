@@ -381,6 +381,8 @@ MEDIA_OUTPUT_DIR = "/opt/hermes/media-output"
 PRESETS = {
     "create_image": {"kind": "image", "backend": "qwen-image-2.1", "model": "qwen_image_2.1-Q4_K", "file": "qwen/qwen-image-2.1-8gb-t2i.json"},
     "edit_image": {"kind": "image", "backend": "qwen-image-2.1", "model": "qwen_image_2.1-Q4_K", "file": "qwen/qwen-image-2.1-8gb-edit.json", "needs_input": True},
+    "dreamlite2_t2i": {"kind": "image", "backend": "dreamlite2", "model": "DreamLite2-base", "file": "dreamlite2/t2i.json", "defaults": {"steps": 20, "cfg": 7.5}},
+    "dreamlite2_edit": {"kind": "image", "backend": "dreamlite2", "model": "DreamLite2-base", "file": "dreamlite2/edit.json", "needs_input": True, "defaults": {"steps": 20, "cfg": 4.0, "image_guidance_scale": 1.5}},
     "journey_video_preview": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo.json", "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
     "journey_video_preview_fl": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/i2v-turbo-fl.json", "needs_input": True, "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
     "journey_video_t2v": {"kind": "video", "backend": "minimax-h3", "model": "minimax_h3_fl2va_pruned_int8+turbo4", "file": "h3/t2v-turbo.json", "area_cap_px": 1032192, "default_width": 1344, "default_height": 768},
@@ -421,6 +423,7 @@ ALLOWED_NODE_CLASSES = frozenset({
     "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3BandAVLatent",
     "H3MultiStream",
     "MiniMaxH3SigmaShift", "Ref2VAVSAGatePatch",
+    "DreamLite2ModelLoader", "DreamLite2Generate", "DreamLite2Edit",
     # Wan2.2 nativi (2026-12-02): expert High/Low GGUF + sampling MoE in due step.
     "WanImageToVideo", "EmptyHunyuanLatentVideo", "ModelSamplingSD3",
     "CLIPLoaderGGUF", "CLIPTextEncode", "KSamplerAdvanced",
